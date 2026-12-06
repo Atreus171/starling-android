@@ -613,6 +613,29 @@ world options. Where a screen draws something clickable no target names
 (the advancements map, the statistics lists, the pack screen's rows, the
 book's page text), the pad drives the pointer instead.
 
+## Touchpad
+
+A DualShock 4's and a DualSense's touchpad moves the menu pointer, and its click is a button
+of its own (`Button::Touchpad`, `touchpad` in the config). gilrs exposes neither, so Horizon
+reads the pad's own input reports (`horizon-dualsense/src/touch.rs`): through one process-wide
+Raw Input sink on Windows (a second HID reader there competes with Windows.Gaming.Input), and
+through a shared HID reader elsewhere. They are the same reports gilrs reads, one byte in after
+the report ID over USB and further in over Bluetooth, parsed as SDL's `SDL_hidapi_ps4.c` and
+`SDL_hidapi_ps5.c` do. Only the first finger down is used.
+
+- In a menu the finger's place on the surface is its place on the window: the pointer goes
+  there, and the click acts as A (a left click). A finger resting still moves nothing, so the
+  pointer stays where it was once the finger lifts. This remains a free pointer on screens where
+  A and the D-pad normally use focus navigation; touching does not turn into arrow steps. The
+  on-screen keyboard is the exception: the finger picks its nearest key.
+- In gameplay the surface does nothing and the click runs whatever action it is bound to, as
+  any other pad button does; Controller Settings > Bindings can put it on any action.
+- A finger on the surface holds the sticks off until it lifts. In splitscreen each player's
+  touchpad only moves that player's view.
+- The DualSense over Bluetooth on Windows sends its simple report, which carries no touchpad,
+  unless the pad is in its enhanced mode (`HORIZON_DUALSENSE_BT=1`, the same setting the output
+  uses). The DualShock 4's Bluetooth reports always carry it.
+
 ## Glyphs
 
 A button is drawn as Horizon's own art where its family has a picture, and otherwise as the label
@@ -920,14 +943,15 @@ documents (none of it measured on Horizon's pad yet):
 
 Each event plays a short shape rather than one flat block: a hit opens at
 full strength and dies away in two steps, an explosion rolls on for half a
-second, a totem swells, a broken block is a 120 ms tick, a split a 90 ms one.
+second, a totem swells, a broken block is a 250 ms tick, a split a 90 ms one.
 Over HID they drive the motors' emulation (the compatible-vibration bytes).
 Measured on the pad, that emulation has inertia: after a full-strength step it
 takes about half a second to settle, so short shapes blur. The Xbox output
-(below) therefore plays a hit as one flat step at the pulse's level for the
-whole pulse: its shaped fade dropped the handle motors below what they answer,
-which left a hit in the trigger motors alone. A broken block and a split are
-one step on either path.
+(below) starts a broken block in the handles, then adds the triggers after
+150 ms without stopping the handles; a hit gives the grips 220 ms. Its shaped fade had dropped the
+handle motors below what they answer, while starting all four together let the
+immediate trigger motors mask the slower handles. A split remains one step on
+either path.
 
 The DualSense has no motors, but two voice-coil actuators, and on USB it is
 also a four-channel 48 kHz audio device whose channels 3 and 4 drive them
@@ -1033,24 +1057,34 @@ ids.
   on, and its handles never. Windows.Gaming.Input and the DualSense take 0..1
   or the byte, so they are unchanged.
 - **Windows on a cable.** A wired pad's HID endpoint is XGIP's stand-in and
-  takes no output report (SDL skips every `\\?\HID#` path there). Windows.
-  Gaming.Input is the way to its trigger motors: `Gamepad::SetVibration`
+  takes no output report (SDL skips every `\\?\HID#` path there).
+  Windows.Gaming.Input is the fallback for its trigger motors:
+  `Gamepad::SetVibration`
   carries `LeftMotor`, `RightMotor`, `LeftTrigger` and `RightTrigger`, all
   0..1, and it shares the pad with other programs (the launcher) instead of
   opening its HID endpoint. A player's wired 1708 pad proved the trigger motors
   reach it: the right trigger buzzed on a broken block, and the four motors
-  played over Bluetooth. Windows needs the app's window in front for any
-  vibration: it stops when the window loses focus. A Bluetooth pad is a real HID device on every OS, and Chromium's own
-  Xbox HID writer drives it there too, so on Windows Bluetooth takes the report
-  above and WGI is only the fallback when the endpoint can't be opened. On
-  Linux and macOS a wired pad takes the USB report. iOS has no hidapi, so the
-  crate builds without output there.
-- **Which link the pad is on.** Windows.Gaming.Input answers it (`IsWireless`),
-  so on Windows WGI is asked first: a wired pad takes WGI's four motors even
-  when Windows still lists a paired Bluetooth entry for it, and a wireless one
-  takes its HID report and falls back to WGI. That also settles the case where
-  a cable is plugged into a pad that is still paired over Bluetooth, which
-  otherwise opened a dead Bluetooth handle.
+  played over Bluetooth. A Series pad on a cable (045e:0b12) exposes why two
+  older APIs cannot be combined: WGI reaches its triggers but can leave its
+  grips still, while XInput reaches the grips and zeroes the triggers.
+  GameInput synchronously enumerates the connected gamepads and selects the
+  requested vendor, product and model rank, then sends the low-frequency,
+  high-frequency, left-trigger and right-trigger levels in one
+  `SetRumbleState`. No second API can overwrite half of the state. WGI's
+  four-field state remains the fallback on Windows installations without
+  GameInput. Windows needs the app's window in front for this vibration: it
+  stops when the window loses focus. A Bluetooth pad is a real HID device on
+  every OS, and Chromium's own Xbox HID writer drives it there too, so on
+  Windows Bluetooth takes the report above and WGI is only the fallback when
+  the endpoint can't be opened. On Linux and macOS a wired pad takes the USB
+  report. iOS has no hidapi, so the crate builds without output there.
+- **Which link the pad is on.** Windows.Gaming.Input answers it
+  (`IsWireless`), with GameInput's device status as the fallback. A wired pad
+  takes GameInput's four-motor state even when Windows still lists a paired
+  Bluetooth entry for it, and a wireless one takes its HID report and falls
+  back to GameInput or WGI. That also settles the case where a cable is plugged
+  into a pad that is still paired over Bluetooth, which otherwise opened a dead
+  Bluetooth handle.
 - **Which pad.** The output follows the pad the player is using, not the first
   one the system lists: the writer takes its ids and its place among identical
   pads, then asks WGI or hidapi for that one. Connecting a second controller
@@ -1109,11 +1143,13 @@ ids.
 - **Trigger levels.** The triggers feel where the action is: a broken block
   buzzes both, a stack split both lightly, an explosion and a totem both, a hit
   both (the handles carry it too), and the radial menu's ticks neither. The
-  broken block's tick is one fixed level: the grips at 60% for 120 ms, the
-  triggers at 35%, so every block feels the same and all four motors answer.
-  35% on the grips for 100 ms sat below what those motors deliver, and only the
-  triggers buzzed. A hit holds one flat step for its whole pulse (the handles
-  70–90%, the triggers 65%, 200–450 ms), so the grips spin up too. A split is
+  broken block's tick keeps the grips at 70%/65% for 250 ms and adds the
+  triggers at 45% after the first 150 ms, so the grips have time to spin up
+  before the faster trigger motors enter. A hit gives its grips a 220 ms lead
+  (both handles 100%, the triggers 65%, 350–600 ms). Turning Impulse Triggers
+  off uses the controller driver's native grip-only force feedback instead of a
+  four-channel Windows state with two zero trigger channels; three tested Xbox
+  pads made that four-channel grip output much weaker. A split is
   lighter and shorter: 55% in the grips, 30% in the triggers, 90 ms. Those are
   the pulses' own levels: the two strengths scale them, squared as "Rumble"
   explains, before any report is built. **Impulse Triggers** (`impulseTriggers:`,

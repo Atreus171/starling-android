@@ -116,6 +116,12 @@ pub(super) struct MenuCursor {
     /// Where the pad put the pointer (GUI pixels); `None` while the mouse
     /// has it.
     pub(super) pos: Option<(f32, f32)>,
+    /// The touchpad's last position this screen saw (GUI pixels), so a finger
+    /// resting still doesn't keep moving the pointer.
+    touch: Option<(f32, f32)>,
+    /// The touchpad moved the pointer last. Regular menus keep showing and clicking that
+    /// pointer instead of turning its absolute position into focus steps.
+    touch_pointer: bool,
     last_poll: Option<Instant>,
     /// The stick moved the cursor last poll (it settles when let go).
     moving: bool,
@@ -751,7 +757,7 @@ impl Game<'_> {
 
     /// Focus mode with something to focus on this screen.
     fn pad_focusing(&self) -> bool {
-        self.pad_focus_mode() && self.pad.menu.focus.is_some()
+        self.pad_focus_mode() && !self.pad.menu.touch_pointer && self.pad.menu.focus.is_some()
     }
 
     /// A button in a menu.
@@ -761,7 +767,20 @@ impl Game<'_> {
         button: Button,
         down: bool,
     ) -> Result<()> {
+        // The touchpad's click acts as A here; an action waiting for its button still sees the
+        // click itself, so `pressed` is kept for the binds list.
+        let pressed = button;
+        let touch_click = button == Button::Touchpad;
+        let button = if button == Button::Touchpad {
+            Button::South
+        } else {
+            button
+        };
         if !down {
+            if touch_click && self.pad.menu.held[0] {
+                self.pad_pointer_button(event_loop, false, false);
+                return Ok(());
+            }
             match button {
                 Button::LeftTrigger if self.pad.menu.trigger.is_some() => {
                     let pressed_a = self.pad.menu.trigger.take().is_some_and(|t| t.pressed_a);
@@ -810,8 +829,8 @@ impl Game<'_> {
             // Start cancels, and so does a button the action can't take (the radial menu's
             // opener under the selecting thumb or on B, `gamepad::opener_refused`): the binding
             // stays.
-            if button != Button::Start && self.settings.controller.can_bind(action, button) {
-                self.settings.controller.bind(action, Some(button));
+            if pressed != Button::Start && self.settings.controller.can_bind(action, pressed) {
+                self.settings.controller.bind(action, Some(pressed));
             }
             return self.handle_option_events(vec![Event::Changed]);
         }
@@ -854,6 +873,32 @@ impl Game<'_> {
                 Button::DPadUp | Button::DPadDown | Button::DPadLeft | Button::DPadRight
             ) {
                 self.pad.menu.repeat = Some((button, Instant::now(), false));
+            }
+            return Ok(());
+        }
+        // On ordinary screens the touchpad is a mouse: its click lands at the absolute pointer,
+        // even though the same screen uses focus navigation for A and the D-pad. The on-screen
+        // keyboard remains focus-only and was handled above.
+        if touch_click
+            && (self.pad.menu.touch_pointer || self.pad.state.touch.is_some())
+            && let Some(batch) = self.gui_batch()
+        {
+            // Button edges are handled before `pad_menu_frame`; put a first touch at its
+            // absolute position before pressing, rather than clicking where the previous input
+            // source left the pointer.
+            if let Some(touch) = self.pad.state.touch {
+                let at = (
+                    touch[0].clamp(0.0, 1.0) * (batch.width - 1.0),
+                    touch[1].clamp(0.0, 1.0) * (batch.height - 1.0),
+                );
+                self.pad.menu.touch = Some(at);
+                self.pad.menu.touch_pointer = true;
+                self.pad_pointer_to(event_loop, at);
+            }
+            self.pad_take_pointer(event_loop);
+            self.pad_pointer_button(event_loop, false, true);
+            if field_at(&self.pad_targets(), self.cursor) {
+                self.pad_open_keyboard();
             }
             return Ok(());
         }
@@ -1031,6 +1076,7 @@ impl Game<'_> {
         if self.pad_binding() {
             return;
         }
+        self.pad.menu.touch_pointer = false;
         // Splitscreen Setup with a player held: the stick cycles it as the D-pad does.
         if !self.prompt_open()
             && self.screen == Screen::Options
@@ -1474,6 +1520,8 @@ impl Game<'_> {
             menu.slider_edit = false;
             menu.open_polls = 0;
             menu.pos = None;
+            menu.touch = None;
+            menu.touch_pointer = false;
             menu.repeat = None;
             menu.held = [false; 2];
             menu.focus = None;
@@ -1526,7 +1574,7 @@ impl Game<'_> {
         } else {
             Vec::new()
         };
-        let focusing = focus_mode && !targets.is_empty();
+        let focusing = focus_mode && !self.pad.menu.touch_pointer && !targets.is_empty();
         let resizing = self.pad_follow_resize(event_loop);
         let restarting = self.pad_prompt_frame(&targets);
         if focusing && !resizing && !restarting && !self.key_focus_restart(event_loop, &targets) {
@@ -1537,7 +1585,49 @@ impl Game<'_> {
             self.settings.controller.look_deadzone,
         );
         let state = self.pad.state;
-        if focusing || self.pad.menu.osk.is_some() {
+        // The touchpad is absolute: the finger's place on its surface is its place on the
+        // window. Only a landing or a move drives the pointer, so a resting finger leaves it
+        // still. The on-screen keyboard is the one focus-only surface: there the nearest key
+        // takes focus.
+        let touching = state.touch.is_some();
+        if let Some(touch) = state.touch
+            && let Some(batch) = self.gui_batch()
+        {
+            let at = (
+                touch[0].clamp(0.0, 1.0) * (batch.width - 1.0),
+                touch[1].clamp(0.0, 1.0) * (batch.height - 1.0),
+            );
+            let moved = self.pad.menu.touch.is_none_or(|was| {
+                (was.0 - at.0).abs() > 0.5 || (was.1 - at.1).abs() > 0.5
+            });
+            self.pad.menu.touch = Some(at);
+            if moved {
+                if self.pad.menu.osk.is_some() {
+                    self.pad.menu.touch_pointer = false;
+                    // The nearest target to the finger takes the focus.
+                    let centres: Vec<(f32, f32)> = targets.iter().map(Target::center).collect();
+                    if let Some(i) = snap::nearest(at, &centres, f32::INFINITY)
+                        && self.pad.menu.focus.map(|f| f.rect) != Some(targets[i].rect)
+                    {
+                        self.pad_focus_on(event_loop, targets[i]);
+                    }
+                } else {
+                    self.pad.menu.touch_pointer = true;
+                    self.pad.menu.glide = None;
+                    self.pad.menu.moving = false;
+                    self.pad_pointer_to(event_loop, at);
+                }
+            }
+        } else if state.touch.is_none() {
+            self.pad.menu.touch = None;
+        }
+        if touching {
+            // A finger on the touchpad drives the menu: the sticks wait until it lifts, and a
+            // stick drag left half-done must not settle from where it started.
+            self.pad.menu.stick = None;
+            self.pad.menu.moving = false;
+            self.pad.menu.gesture = None;
+        } else if focusing || self.pad.menu.osk.is_some() {
             // The stick steps like the D-pad.
             let dir = gamepad::stick_direction_held(
                 gamepad::radial(state.left, move_deadzone),
@@ -2317,6 +2407,7 @@ impl Game<'_> {
             return;
         };
         if self.pad_focus_mode()
+            && !self.pad.menu.touch_pointer
             && let Some(focus) = self.pad.menu.focus
         {
             self.draw_pad_focus(batch, focus);
