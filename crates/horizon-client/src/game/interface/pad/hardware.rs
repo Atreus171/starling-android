@@ -658,7 +658,7 @@ pub(in crate::game) struct PadRouter {
     /// Each player's own output while several play: gilrs' force feedback has no trigger
     /// motors, so a guest's vibration would move the grips alone. One link per pad, dropped
     /// when the pad goes or the router hands the reader back.
-    xbox: Vec<(PadId, xbox::Link)>,
+    xbox: Vec<(PadId, xbox::Target, xbox::Link, Instant, u8)>,
     /// The pads whose first input the log has named.
     heard: Vec<PadId>,
     /// The lightbar colour each routed player's pad was last told, so a frame that changes
@@ -695,10 +695,24 @@ impl PadRouter {
         let target = self.gilrs.as_ref().and_then(|g| xbox_pad_target(g, id))?;
         // Open the pad on a frame it isn't vibrating too: a link started on the pulse's own
         // frame has to find the pad first, and a slow one would lose that first vibration.
-        Some(match self.xbox.iter().position(|(pad, _)| *pad == id) {
-            Some(index) => index,
+        Some(match self.xbox.iter().position(|(pad, ..)| *pad == id) {
+            Some(index) => {
+                let entry = &mut self.xbox[index];
+                if entry.1 != target {
+                    *entry = (id, target, xbox::Link::start(target), Instant::now(), 0);
+                    self.lights.retain(|(pad, _)| *pad != id);
+                } else if entry.2.open().is_none()
+                    && entry.4 < 5
+                    && entry.3.elapsed() >= Duration::from_secs(1)
+                {
+                    entry.2.scan();
+                    entry.3 = Instant::now();
+                    entry.4 += 1;
+                }
+                index
+            },
             None => {
-                self.xbox.push((id, xbox::Link::start(target)));
+                self.xbox.push((id, target, xbox::Link::start(target), Instant::now(), 0));
                 self.xbox.len() - 1
             }
         })
@@ -741,7 +755,6 @@ impl PadRouter {
             }
             return;
         }
-        let Some(target) = self.gilrs.as_ref().and_then(|g| xbox_pad_target(g, id)) else {
         let Some(index) = self.link(id) else {
             // A pad the output can't drive (a DualSense without its link): gilrs' force feedback
             // still buzzes its grips.
@@ -756,27 +769,13 @@ impl PadRouter {
         if pulses.is_empty() {
             return;
         }
-        let open = self.xbox[index].1.open().is_some();
+        let open = self.xbox[index].2.open().is_some();
         for pulse in &pulses {
-            self.xbox[index]
-                .1
-                .rumble({
-                    let lead = pulse.millis.min(150);
-                    let handles = xbox::Motors::levels(pulse.strong, pulse.weak, [0.0; 2]);
-                    let all = xbox::Motors::levels(
-                        pulse.strong,
-                        pulse.weak,
-                        if impulse { pulse.triggers } else { [0.0; 2] },
-                    );
-                    let mut steps = vec![(handles, Duration::from_millis(u64::from(lead)))];
-                    if pulse.millis > lead {
-                        steps.push((
-                            all,
-                            Duration::from_millis(u64::from(pulse.millis - lead)),
-                        ));
-                    }
-                    steps
-                });
+            let triggers = if impulse { pulse.triggers } else { [0.0; 2] };
+            self.xbox[index].2.rumble(vec![(
+                xbox::Motors::levels(pulse.strong, pulse.weak, triggers),
+                Duration::from_millis(u64::from(pulse.millis)),
+            )]);
         }
         // A link still looking for the pad can't buzz this pulse yet: gilrs' force feedback
         // carries its grips now, and the link plays it too if the pad answers in time.
@@ -803,7 +802,7 @@ impl PadRouter {
         if shown.as_ref().is_some_and(|(_, colour)| *colour == lightbar) {
             return;
         }
-        self.xbox[index].1.light(lightbar);
+        self.xbox[index].2.light(lightbar);
         match shown {
             Some((_, colour)) => *colour = lightbar,
             None => self.lights.push((id, lightbar)),
@@ -833,7 +832,7 @@ impl PadRouter {
         }
         // That player's game opens its own output now: a link kept here would write to the same
         // pad twice (exclusive over HID).
-        self.xbox.retain(|(pad, _)| *pad != id);
+        self.xbox.retain(|(pad, ..)| *pad != id);
         self.lights.retain(|(pad, _)| *pad != id);
         // The pad's own ids, not whichever pad this game last read: a second controller (an Xbox
         // one offered to join) must never take the player's motors and lightbar.
@@ -918,10 +917,12 @@ impl PadRouter {
                 gilrs::EventType::Disconnected => {
                     log::info!("Controller disconnected: {}", describe(&gilrs.gamepad(id)));
                     // Its own output goes with it: a link on the old one buzzes nothing.
-                    self.xbox.retain(|(pad, _)| *pad != id);
+                    self.xbox.retain(|(pad, ..)| *pad != id);
                     self.heard.retain(|heard| *heard != id);
                     // The others' links that gave up get their tries back, as the solo reader's.
-                    self.xbox.iter().for_each(|(_, link)| link.scan());
+                    self.xbox
+                        .iter()
+                        .for_each(|(_, _, link, _, _)| link.scan());
                     self.lights.retain(|(pad, _)| *pad != id);
                     events.push(PadEvent::Gone(id));
                 }
