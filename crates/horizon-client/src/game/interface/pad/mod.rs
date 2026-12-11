@@ -321,7 +321,10 @@ impl Pads {
     pub(super) fn device_or_virtual(&self) -> Option<Device> {
         self.device.clone().or_else(|| {
             self.in_use.then(|| Device {
-                name: "Virtual controller".to_owned(),
+                name: horizon_client::lang::get_or(
+                    "horizon.pad.virtual_controller",
+                    "Virtual controller",
+                ),
                 vendor: None,
                 product: None,
             })
@@ -889,6 +892,10 @@ impl Game<'_> {
             if !self.screen_key_pressed(KeyCode::Escape, false) {
                 self.editor_input(editor, Some(KeyCode::Escape), None);
             }
+            return Ok(());
+        }
+        // A mod's own screen hears Escape first, as from the keyboard, and may keep it.
+        if self.mod_screen().is_some() && self.screen_key_pressed(KeyCode::Escape, false) {
             return Ok(());
         }
         self.key_pressed(KeyCode::Escape, KeyCode::Escape)
