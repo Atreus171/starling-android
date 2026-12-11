@@ -94,7 +94,7 @@ pub struct HudAtlas {
     pub height: u32,
     pub sprites: HashMap<String, Rect>,
     /// The controller art filtered to the size a view at GUI scale 1 shows it, by the
-    /// sprite it belongs to ([`SCALE_ONE_ART_SUFFIX`]): the packed art is twice the
+    /// sprite it belongs to: the packed art is twice the
     /// drawn size, so scale 2 samples it whole while scale 1 would halve it again and
     /// nearest sampling would drop a pack art's thin strokes.
     pub at_scale_one: HashMap<String, Rect>,
@@ -490,18 +490,10 @@ fn gui_sprite_fits_atlas(w: u32, h: u32, blur: bool) -> bool {
 /// A packed atlas image: sprite name, size and RGBA pixels.
 type PackedImage = (String, u32, u32, Vec<u8>);
 
-/// The controller art's sprite prefix: it is drawn at half its texels per GUI pixel,
-/// so a 32 texel texture is crisp at GUI scale 2 and would lose a pack art's thin
-/// strokes at scale 1, where nearest sampling halves it again.
-const SCALE_ONE_ART: &str = "horizon:gui/controller/";
-/// The suffix of the copy the controller art is packed under for GUI scale 1:
-/// already filtered to the size that scale draws it (`HudAtlas::at_scale_one`).
-pub const SCALE_ONE_ART_SUFFIX: &str = "@1x";
-
 /// `w`x`h` RGBA texels filtered down to `tw`x`th`, each target texel the average of the
 /// source texels whose centres it covers (a 32 texel texture halved averages 2x2 blocks).
 /// Alpha is averaged premultiplied, so a transparent texel does not darken the art's edge.
-fn resample_rgba(pixels: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
+pub(crate) fn resample_rgba(pixels: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity((tw * th * 4) as usize);
     let at = |x: u32, y: u32| {
         let i = ((y.min(h - 1) * w + x.min(w - 1)) * 4) as usize;
@@ -517,7 +509,7 @@ fn resample_rgba(pixels: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
         let y1 = (ty + 1) as f32 * h as f32 / th as f32;
         let rows = ((y0.floor() as u32)..(y1.ceil() as u32)).filter(|&y| {
             let centre = y as f32 + 0.5;
-            centre > y0 && centre < y1
+            centre >= y0 && centre < y1
         });
         let rows: Vec<u32> = rows.collect();
         for tx in 0..tw {
@@ -527,7 +519,7 @@ fn resample_rgba(pixels: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
             for &y in &rows {
                 for x in (x0.floor() as u32)..(x1.ceil() as u32) {
                     let centre = x as f32 + 0.5;
-                    if centre <= x0 || centre >= x1 {
+                    if centre < x0 || centre >= x1 {
                         continue;
                     }
                     let [r, g, b, a] = at(x, y);
@@ -1695,28 +1687,7 @@ impl HudAtlas {
         // The controller art filtered to the size a view at GUI scale 1 draws it (the
         // sprite a pack replaces included): the packed art is twice that, and nearest
         // sampling halves it at scale 1, dropping the thin strokes of a pack's art.
-        let mut scale_one = Vec::new();
-        for (name, w, h, data) in &images {
-            let Some(base) = name.strip_prefix(SCALE_ONE_ART) else {
-                continue;
-            };
-            let tall = crate::pad_glyph::DRAWN_HEIGHT as u32;
-            if *w == 0 || *h <= tall || data.len() != (w * h * 4) as usize {
-                continue;
-            }
-            let wide =
-                ((u64::from(*w) * u64::from(tall) + u64::from(*h) / 2) / u64::from(*h)) as u32;
-            let wide = wide.max(1);
-            if (wide, tall) == (*w, *h) {
-                continue;
-            }
-            scale_one.push((
-                format!("{SCALE_ONE_ART}{base}{SCALE_ONE_ART_SUFFIX}"),
-                wide,
-                tall,
-                resample_rgba(data, *w, *h, wide, tall),
-            ));
-        }
+        let (scale_one, scale_one_names) = crate::pad_glyph::scale_one_images(&images, &animated);
         images.extend(scale_one);
         if full {
             // Official Recipes artwork from Just Enough Items, under MIT.
@@ -1836,8 +1807,8 @@ impl HudAtlas {
             };
             // The scale-1 copy is kept apart from `sprites`: only the glyph that draws
             // it looks it up, and nothing else may take it for a texture of its own.
-            match name.strip_suffix(SCALE_ONE_ART_SUFFIX) {
-                Some(base) => at_scale_one.insert(base.to_owned(), rect),
+            match scale_one_names.get(name) {
+                Some(base) => at_scale_one.insert(base.clone(), rect),
                 None => sprites.insert(name.clone(), rect),
             };
         }
@@ -4539,6 +4510,15 @@ mod coverage_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scale_one_filter_keeps_a_row_on_a_cell_boundary() {
+        let mut pixels = vec![0; 24 * 24 * 4];
+        for x in 0..24 {
+            pixels[(24 + x) * 4..(24 + x) * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let result = super::resample_rgba(&pixels, 24, 24, 16, 16);
+        assert!(result.chunks_exact(4).any(|pixel| pixel[3] != 0));
+    }
     use super::*;
 
     #[test]
@@ -6322,12 +6302,6 @@ texture=wide",
         assert_eq!(atlas.sprites[name].texels(size), (32, 32));
         let small = atlas.at_scale_one[name];
         assert_eq!(small.texels(size), (16, 16));
-        assert!(
-            !atlas
-                .sprites
-                .contains_key(&format!("{name}{SCALE_ONE_ART_SUFFIX}")),
-            "the filtered copy is not a texture of its own"
-        );
         let (tw, th) = small.texels(size);
         let (x, y) = (
             (small.u0 * atlas.width as f32).round() as u32,

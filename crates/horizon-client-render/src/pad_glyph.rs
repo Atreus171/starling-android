@@ -7,6 +7,44 @@ use crate::gamepad::{Button, GlyphOf, GlyphStyle, MenuJob, PadSettings};
 use crate::hud::{HudAtlas, HudBatch, rgba};
 use crate::pad_cursor;
 
+/// Prepare fixed-size copies of static controller images for GUI scale 1.
+/// Names are tracked explicitly so a pack's own `@1x` sprite is never consumed.
+pub(crate) fn scale_one_images(
+    images: &[(String, u32, u32, Vec<u8>)],
+    animated: &[String],
+) -> (
+    Vec<(String, u32, u32, Vec<u8>)>,
+    std::collections::HashMap<String, String>,
+) {
+    let mut copies = Vec::new();
+    let mut names = std::collections::HashMap::new();
+    for (name, w, h, data) in images {
+        if !name.starts_with("horizon:gui/controller/")
+            || animated.contains(name)
+            || *w == 0
+            || *h <= DRAWN_HEIGHT as u32
+            || data.len() != (*w as usize) * (*h as usize) * 4
+        {
+            continue;
+        }
+        let tall = DRAWN_HEIGHT as u32;
+        let wide =
+            ((u64::from(*w) * u64::from(tall) + u64::from(*h) / 2) / u64::from(*h)).max(1) as u32;
+        let mut copy_name = format!("{name}@1x");
+        while images.iter().any(|image| image.0 == copy_name) || names.contains_key(&copy_name) {
+            copy_name.push_str("@1x");
+        }
+        copies.push((
+            copy_name.clone(),
+            wide,
+            tall,
+            crate::hud::resample_rgba(data, *w, *h, wide, tall),
+        ));
+        names.insert(copy_name, name.clone());
+    }
+    (copies, names)
+}
+
 /// The art's height as drawn, in GUI pixels. Its texture is twice that, so it maps pixel for pixel
 /// at GUI scale 2 and to whole pixels at 4; at scale 1 the atlas packs a copy already filtered to
 /// the size it shows there (`HudAtlas::at_scale_one`), which [`draw_tinted`] prefers.
@@ -387,7 +425,7 @@ pub fn draw_tinted(
         // the atlas filtered to this size draws the glyph where there is one.
         let small = atlas.sprites.get(name).copied().and_then(|full| {
             let (_, texels) = full.texels((atlas.width, atlas.height));
-            if h * batch.scale < texels as f32 {
+            if h * batch.scale <= DRAWN_HEIGHT && h * batch.scale < texels as f32 {
                 atlas.at_scale_one.get(name).copied()
             } else {
                 None
@@ -470,6 +508,22 @@ fn decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn filtered_art_skips_animation_and_never_uses_an_existing_name() {
+        let image = |name: &str| (name.to_owned(), 32, 32, vec![255; 32 * 32 * 4]);
+        let name = "horizon:gui/controller/example";
+        let animated = "horizon:gui/controller/animated";
+        let existing = format!("{name}@1x");
+        let images = vec![image(name), image(&existing), image(animated)];
+        let (_, names) = super::scale_one_images(&images, &[animated.to_owned()]);
+        assert!(!names.contains_key(&existing));
+        assert!(
+            names
+                .iter()
+                .any(|(copy, base)| copy != &existing && base == name)
+        );
+        assert!(!names.values().any(|base| base == animated));
+    }
     use super::*;
 
     fn atlas() -> HudAtlas {
@@ -735,6 +789,25 @@ mod tests {
         );
         assert_eq!(two.vertices[0].uv, [full.u0, full.v0]);
         assert_eq!(two.vertices[2].uv, [full.u1, full.v1]);
+        // A 64-texel resource-pack replacement must not enlarge the 16-texel copy at scale 2.
+        let large = Rect {
+            u0: 0.5,
+            v0: 0.5,
+            u1: 0.5 + 64.0 / atlas.width as f32,
+            v1: 0.5 + 64.0 / atlas.height as f32,
+            w: 64,
+            h: 64,
+        };
+        atlas.sprites.insert(name.to_owned(), large);
+        let mut two_large = HudBatch::scratch([640, 480]);
+        draw(
+            &mut two_large,
+            &atlas,
+            g(Button::South, GlyphStyle::Xbox),
+            10.0,
+            20.0,
+        );
+        assert_eq!(two_large.vertices[0].uv, [large.u0, large.v0]);
     }
 
     #[test]
