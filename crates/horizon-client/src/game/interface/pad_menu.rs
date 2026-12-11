@@ -1598,8 +1598,9 @@ impl Game<'_> {
             if let Some(was) = self.pad.menu.touch.replace(at)
                 && !fresh
             {
-                let dx = (at.0 - was.0) * (batch.width - 1.0);
-                let dy = (at.1 - was.1) * (batch.height - 1.0);
+                let speed = self.settings.controller.touchpad_sensitivity;
+                let dx = (at.0 - was.0) * (batch.width - 1.0) * speed;
+                let dy = (at.1 - was.1) * (batch.height - 1.0) * speed;
                 if dx.abs() + dy.abs() > 0.01 {
                     if self.pad.menu.pos.is_none() {
                         // Show the pointer where the mouse left it, then slide from there:

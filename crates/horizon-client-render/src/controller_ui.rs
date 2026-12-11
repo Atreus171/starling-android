@@ -76,6 +76,8 @@ pub enum Switch {
     MotionAim,
     /// A DualShock 4 or DualSense touchpad drives the menu pointer.
     Touchpad,
+    MotionInvertX,
+    MotionInvertY,
 }
 
 impl Switch {
@@ -85,6 +87,8 @@ impl Switch {
             Switch::ImpulseTriggers => "horizon.options.impulse_triggers",
             Switch::MotionAim => "horizon.options.motion_aim",
             Switch::Touchpad => "horizon.options.touchpad",
+            Switch::MotionInvertX => "horizon.options.motion_invert_x",
+            Switch::MotionInvertY => "horizon.options.motion_invert_y",
         }
     }
     fn on(self, s: &Settings) -> bool {
@@ -93,6 +97,8 @@ impl Switch {
             Switch::ImpulseTriggers => s.controller.impulse_triggers,
             Switch::MotionAim => s.controller.motion_aim,
             Switch::Touchpad => s.controller.touchpad,
+            Switch::MotionInvertX => s.controller.motion_invert_x,
+            Switch::MotionInvertY => s.controller.motion_invert_y,
         }
     }
     fn toggle(self, s: &mut Settings) {
@@ -103,6 +109,8 @@ impl Switch {
             }
             Switch::MotionAim => s.controller.motion_aim = !s.controller.motion_aim,
             Switch::Touchpad => s.controller.touchpad = !s.controller.touchpad,
+            Switch::MotionInvertX => s.controller.motion_invert_x = !s.controller.motion_invert_x,
+            Switch::MotionInvertY => s.controller.motion_invert_y = !s.controller.motion_invert_y,
         }
     }
 }
@@ -394,7 +402,24 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                     "Motion",
                     vec![
                         switch(Switch::MotionAim, "horizon.options.motion_aim.about"),
+                        option(Opt::PadMotionMode, "horizon.options.motion_mode.about"),
+                        switch(
+                            Switch::MotionInvertX,
+                            "horizon.options.motion_invert_x.about",
+                        ),
+                        switch(
+                            Switch::MotionInvertY,
+                            "horizon.options.motion_invert_y.about",
+                        ),
+                        option(
+                            Opt::PadMotionSensitivity,
+                            "horizon.options.motion_sensitivity.about",
+                        ),
                         switch(Switch::Touchpad, "horizon.options.touchpad.about"),
+                        option(
+                            Opt::PadTouchpadSensitivity,
+                            "horizon.options.touchpad_sensitivity.about",
+                        ),
                     ],
                 ),
             ],
@@ -441,6 +466,8 @@ impl Item {
             Item::Switch(Switch::ImpulseTriggers) => Some(c.impulse_triggers),
             Item::Switch(Switch::MotionAim) => Some(c.motion_aim),
             Item::Switch(Switch::Touchpad) => Some(c.touchpad),
+            Item::Switch(Switch::MotionInvertX) => Some(c.motion_invert_x),
+            Item::Switch(Switch::MotionInvertY) => Some(c.motion_invert_y),
             Item::Option(Opt::PadPlayInBackground) => Some(c.play_in_background),
             Item::Option(Opt::PadAdaptiveTriggers) => Some(c.adaptive_triggers),
             Item::Option(Opt::PadInvertX) => Some(c.invert_x),

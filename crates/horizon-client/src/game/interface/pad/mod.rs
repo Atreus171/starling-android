@@ -105,6 +105,11 @@ pub(super) struct Pads {
     /// The landing count the tap tracker last saw, so a lift and a new touch between polls
     /// start a tap afresh instead of looking like a long slide.
     touch_landing: u64,
+    /// Toggle-mode gyro starts disabled and only changes on a button press.
+    motion_toggled: bool,
+    /// Bias measured from a stationary controller when calibration is requested.
+    motion_bias: [f32; 3],
+    motion_calibration: Option<(Instant, [f32; 3], u32)>,
     /// The right stick's turn still easing out under the cinematic camera.
     look: gamepad::SmoothLook,
     /// The cursor the pad drives in menus.
@@ -743,6 +748,18 @@ impl Game<'_> {
     /// A bound action: a vanilla mapping acts as its default key or mouse
     /// button, like a rebound keyboard key.
     fn pad_action(&mut self, action: &str, down: bool) -> Result<()> {
+        if action == "pad.gyroCalibrate" {
+            if down {
+                self.pad.motion_calibration = Some((Instant::now(), [0.0; 3], 0));
+            }
+            return Ok(());
+        }
+        if action == "pad.gyroButton" {
+            if down {
+                self.pad.motion_toggled = !self.pad.motion_toggled;
+            }
+            return Ok(());
+        }
         let Some(route) = gamepad::route(action) else {
             log::warn!("Horizon: controller action {action} has no handler");
             return Ok(());
@@ -989,12 +1006,42 @@ impl Game<'_> {
         // while the player is actually aiming with a bow, crossbow, trident, or spyglass. When the
         // mouse takes over, the pad state may still hold the last gyro sample, but it must not
         // turn the camera alongside mouse look.
+        let motion_button = settings.binding("pad.gyroButton").is_some_and(|button| {
+            match button {
+                Button::LeftTrigger => self.pad.state.triggers[0] >= settings.trigger_threshold,
+                Button::RightTrigger => self.pad.state.triggers[1] >= settings.trigger_threshold,
+                _ => self.pad.state.held(button),
+            }
+        });
+        let motion_active = match settings.motion_mode {
+            gamepad::MotionMode::Aiming => self.motion_aiming(),
+            gamepad::MotionMode::Always => true,
+            gamepad::MotionMode::Hold => motion_button,
+            gamepad::MotionMode::HoldOff => !motion_button,
+            gamepad::MotionMode::Toggle => self.pad.motion_toggled,
+        };
+        let raw = self.pad.state.motion;
+        let calibrating = self.pad.motion_calibration.is_some();
+        if let Some((started, mut sum, count)) = self.pad.motion_calibration {
+            for i in 0..3 {
+                sum[i] += raw[i];
+            }
+            let count = count.saturating_add(1);
+            if started.elapsed() >= Duration::from_secs(2) {
+                self.pad.motion_bias = sum.map(|v| v / count as f32);
+                self.pad.motion_calibration = None;
+            } else {
+                self.pad.motion_calibration = Some((started, sum, count));
+            }
+        }
         if settings.motion_aim
             && self.pad.in_use
             && self.camera_type.is_first_person()
-            && self.motion_aiming()
+            && motion_active
+            && !calibrating
         {
-            let motion = gamepad::motion_delta(self.pad.state.motion, settings, seconds);
+            let calibrated = std::array::from_fn(|i| raw[i] - self.pad.motion_bias[i]);
+            let motion = gamepad::motion_delta(calibrated, settings, seconds);
             turn.0 += motion.0;
             turn.1 += motion.1;
         }

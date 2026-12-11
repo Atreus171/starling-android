@@ -647,10 +647,14 @@ feature is off by default and is controlled by `motionAim` in
 `horizon-controller.txt`, or by **Controller Settings > Motion > Motion Aim**.
 It only acts in first person while the player is actually aiming with a bow,
 crossbow, trident, or spyglass. The pad's normalized
-gyro follows its real turn (about 2000 degrees a second at full scale, so the
-view turns as far as the pad does) and keeps the inversion settings of the
-right stick; it is not scaled by the stick's sensitivity, which would make a
-natural turn feel slow. Menus continue to use the touchpad pointer and do not
+gyro follows its real turn (about 2000 degrees a second at full scale), with its
+own sensitivity and inversion settings. Gyro Activation can instead keep it
+always on, require holding a bound Gyro Button, pause it while holding the
+button, or toggle it on each press. The button is unbound by default. To
+calibrate, bind Calibrate Gyro and press it in gameplay, then keep the controller
+still for two seconds; the measured bias lasts until the game closes.
+Touchpad Sensitivity changes the menu pointer speed independently. Menus continue
+to use the touchpad pointer and do not
 turn from the gyro, and neither does the mouse/keyboard once it takes over. Each
 splitscreen player receives only the motion data from that player's pad.
 

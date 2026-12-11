@@ -331,6 +331,8 @@ pub const ACTIONS: &[(&str, Option<Button>)] = &[
     ("key.fullscreen", None),
     ("key.socialInteractions", None),
     ("key.quickActions", None),
+    ("pad.gyroButton", None),
+    ("pad.gyroCalibrate", None),
     ("key.saveToolbarActivator", None),
     ("key.loadToolbarActivator", None),
     ("key.hotbar.1", None),
@@ -373,6 +375,7 @@ pub fn route(action: &str) -> Option<Route> {
         HOTBAR_PREVIOUS => Some(Route::HotbarStep { next: false }),
         HOTBAR_NEXT => Some(Route::HotbarStep { next: true }),
         RADIAL => Some(Route::Radial),
+        "pad.gyroButton" | "pad.gyroCalibrate" => Some(Route::Held),
         "key.sneak" => Some(Route::Sneak),
         "key.screenshot" => Some(Route::Screenshot),
         "key.smoothCamera" => Some(Route::SmoothCamera),
@@ -395,6 +398,8 @@ pub const RADIAL_CAPTION: &str = "horizon.pad.action.radial";
 /// Horizon's own English for the pad-only actions.
 pub fn action_caption(action: &str) -> &str {
     match action {
+        "pad.gyroButton" => "horizon.pad.action.gyro",
+        "pad.gyroCalibrate" => "horizon.pad.action.gyro_calibrate",
         HOTBAR_PREVIOUS => "Hotbar: Previous Slot",
         HOTBAR_NEXT => "Hotbar: Next Slot",
         RADIAL => RADIAL_CAPTION,
@@ -673,6 +678,41 @@ pub fn steam_keyboard(choice: TextKeyboard) -> bool {
     }
 }
 
+/// When motion aiming is active, after its master switch is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MotionMode {
+    #[default]
+    Aiming,
+    Always,
+    Hold,
+    HoldOff,
+    Toggle,
+}
+impl MotionMode {
+    pub const ALL: [Self; 5] = [
+        Self::Aiming,
+        Self::Always,
+        Self::Hold,
+        Self::HoldOff,
+        Self::Toggle,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Aiming => "aiming",
+            Self::Always => "always",
+            Self::Hold => "hold",
+            Self::HoldOff => "holdOff",
+            Self::Toggle => "toggle",
+        }
+    }
+    fn parse(s: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|v| v.name() == s)
+            .unwrap_or_default()
+    }
+}
+
 /// The controller settings (`horizon-controller.txt`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PadSettings {
@@ -691,6 +731,12 @@ pub struct PadSettings {
     pub touchpad: bool,
     /// A DualShock 4's or DualSense's gyro turns the view in gameplay.
     pub motion_aim: bool,
+    pub motion_mode: MotionMode,
+    pub motion_invert_x: bool,
+    pub motion_invert_y: bool,
+    /// Independent multipliers for gyro aiming and touchpad pointer movement.
+    pub motion_sensitivity: f32,
+    pub touchpad_sensitivity: f32,
     /// How hard the handles buzz, 0..1: the player's own strength (docs/controllers.md
     /// "Rumble").
     pub vibration_strength: f32,
@@ -753,6 +799,11 @@ impl Default for PadSettings {
             block_vibration: true,
             touchpad: true,
             motion_aim: false,
+            motion_mode: MotionMode::Aiming,
+            motion_invert_x: false,
+            motion_invert_y: false,
+            motion_sensitivity: 1.0,
+            touchpad_sensitivity: 1.0,
             vibration_strength: 1.0,
             impulse_strength: 1.0,
             lightbar: Lightbar::Health,
@@ -827,6 +878,15 @@ impl PadSettings {
                 "blockVibration" => s.block_vibration = flag(s.block_vibration),
                 "touchpad" => s.touchpad = flag(s.touchpad),
                 "motionAim" => s.motion_aim = flag(s.motion_aim),
+                "motionMode" => s.motion_mode = MotionMode::parse(value),
+                "motionInvertX" => s.motion_invert_x = flag(s.motion_invert_x),
+                "motionInvertY" => s.motion_invert_y = flag(s.motion_invert_y),
+                "motionSensitivity" => {
+                    s.motion_sensitivity = bounded(s.motion_sensitivity, 0.25, 3.0)
+                }
+                "touchpadSensitivity" => {
+                    s.touchpad_sensitivity = bounded(s.touchpad_sensitivity, 0.25, 3.0)
+                }
                 "splitVibration" => legacy_split_vibration = flag(legacy_split_vibration),
                 "vibrationStrength" => s.vibration_strength = unit(s.vibration_strength),
                 "impulseStrength" => s.impulse_strength = unit(s.impulse_strength),
@@ -970,6 +1030,11 @@ impl PadSettings {
             bool_text(self.nintendo_letters),
             self.keyboard.name(),
         );
+        text.push_str(&format!(
+            "motionSensitivity:{}\ntouchpadSensitivity:{}\nmotionMode:{}\nmotionInvertX:{}\nmotionInvertY:{}\n",
+            self.motion_sensitivity, self.touchpad_sensitivity, self.motion_mode.name(),
+            bool_text(self.motion_invert_x), bool_text(self.motion_invert_y),
+        ));
         text.push_str(&format!(
             "craftOnServers:{}\ngameplayGuide:{}\npointerSpeed:{}\nscrollSpeed:{}\nrepeatDelay:{}\nrepeatInterval:{}\n",
             bool_text(self.craft_on_servers),
@@ -1160,8 +1225,15 @@ pub fn motion_delta(motion: [f32; 3], settings: &PadSettings, seconds: f32) -> (
     let pitch = deadzone(motion[0]);
     (
         // The controller's positive yaw is opposite to the game's positive camera yaw.
-        yaw * MOTION_SPEED * seconds * if settings.invert_x { 1.0 } else { -1.0 },
-        pitch * MOTION_SPEED * seconds * if settings.invert_y { 1.0 } else { -1.0 },
+        yaw * MOTION_SPEED
+            * settings.motion_sensitivity
+            * seconds
+            * if settings.motion_invert_x { 1.0 } else { -1.0 },
+        pitch
+            * MOTION_SPEED
+            * settings.motion_sensitivity
+            * seconds
+            * if settings.motion_invert_y { 1.0 } else { -1.0 },
     )
 }
 
@@ -2466,12 +2538,32 @@ bind_key.hotbar.2:north
         assert_eq!(motion_delta([0.001, -0.001, 0.0], &s, 1.0), (0.0, 0.0));
         // Inversion turns the same axes the other way.
         let inverted = PadSettings {
-            invert_x: true,
-            invert_y: true,
+            motion_invert_x: true,
+            motion_invert_y: true,
             ..PadSettings::default()
         };
         let (yaw, pitch) = motion_delta([0.5, 0.5, 0.0], &inverted, 1.0);
         assert!((yaw - 1000.0).abs() < 1e-3 && (pitch - 1000.0).abs() < 1e-3);
+        let faster = PadSettings {
+            motion_sensitivity: 2.0,
+            ..PadSettings::default()
+        };
+        assert_eq!(motion_delta([0.0, 0.5, 0.0], &faster, 1.0).0, -2000.0);
+    }
+
+    #[test]
+    fn motion_preferences_and_bindings_round_trip() {
+        let mut s = PadSettings {
+            motion_mode: MotionMode::HoldOff,
+            motion_invert_x: true,
+            motion_invert_y: true,
+            motion_sensitivity: 1.5,
+            touchpad_sensitivity: 2.0,
+            ..PadSettings::default()
+        };
+        s.bind("pad.gyroButton", Some(Button::LeftBumper));
+        s.bind("pad.gyroCalibrate", Some(Button::Touchpad));
+        assert_eq!(PadSettings::parse(&s.serialize()), s);
     }
 
     #[test]
