@@ -216,10 +216,17 @@ impl GameInputPad {
         ) -> i32;
         type UnregisterCallback = unsafe extern "system" fn(*mut c_void, u64, u64) -> bool;
 
-        // SAFETY: this only loads Microsoft's system GameInput DLL; keeping `library` in
-        // GameInputInner keeps every function and vtable implementation resident.
-        let library = match unsafe { Library::new("GameInput.dll") } {
-            Ok(library) => library,
+        // Restrict lookup to System32 rather than loading a DLL from the current directory or
+        // PATH. If GameInput is absent there, WGI remains the fallback.
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        // SAFETY: the system library is kept in GameInputInner for the lifetime of its symbols.
+        let library = match unsafe {
+            libloading::os::windows::Library::load_with_flags(
+                "GameInput.dll",
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        } {
+            Ok(library) => Library::from(library),
             Err(error) => {
                 gameinput_log(format_args!("DLL load failed: {error}"));
                 return None;

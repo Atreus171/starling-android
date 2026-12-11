@@ -1087,7 +1087,10 @@ impl Game<'_> {
         }
         if let Some(output) = self
             .pad_xbox_output()
-            .filter(|_| self.settings.controller.impulse_triggers)
+            .filter(|_| {
+                self.settings.controller.impulse_triggers
+                    || (cfg!(not(windows)) && self.pad.devices.dualshock)
+            })
         {
             // All four motors go through the pad's own output. The trigger motors have no other
             // path, and the handles ride along so the same pulse can't be cut: gilrs' force
