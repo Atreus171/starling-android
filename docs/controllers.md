@@ -635,15 +635,18 @@ specific physical button, without changing its position in Nintendo letter mode
 | Xbox, also Auto, Steam Deck and anything unknown | `xb_*`: a b x y, lb rb lt rt, view menu, l3 r3, up down left right | none |
 | PlayStation | `psx_*`: cross circle square triangle, l1 r1 l2 r2, create options, l3 r3, up down left right | none |
 | Nintendo | `nx_*`, by what the pad prints: b a y x at south, east, west and north, l r zl zr, minus plus, l3 r3, up down left right | none |
+
 Each family has its own file for every picture, so a family's art can change without touching
-another's. L3 and R3 share the Xbox-style GreatDocBrown pair; each family keeps its selected D-pad.
+another's. L3 and R3 share an Xbox-style GreatDocBrown design with family-specific colours; each
+family keeps its selected D-pad.
 Nintendo's letters are plain white, as the pad prints them, where Xbox's carry Xbox's colours. Text
 remains for what runs inside a line of text, and for an atlas without the sprite.
 
 The native PNGs adapt GreatDocBrown's CC0 sheets under Atreus171's direction. Their source and
 adaptation credits are in `CREDITS-GreatDocBrown.txt` beside the textures and in
 `THIRD_PARTY_NOTICES.md`. `tools/pad_glyphs/gen.py` remains only as a legacy drawing helper and
-requires an explicit output directory; it does not regenerate these assets.
+requires an explicit output directory, preventing accidental overwrites on a no-argument run.
+Pointing it at the controller assets directory can still overwrite these PNGs.
 
 The art is in `crates/horizon-client/assets/horizon/textures/gui/controller/`, built into the binary, one
 line of `pad_glyph::ART` per picture: a button with no line is text, and adding one is that line and its

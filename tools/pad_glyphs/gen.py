@@ -1,7 +1,8 @@
 """Legacy helper for drawing the controller glyph style that preceded the native GreatDocBrown set.
 
 Run from the repo root: python3 tools/pad_glyphs/gen.py <outdir> [name ...]
-An explicit output directory is required so this helper cannot overwrite the native CC0 assets.
+An explicit output directory prevents a no-argument run from overwriting the native CC0 assets;
+choosing the controller assets directory explicitly can still overwrite them.
 Names limit the output to those glyphs.
 """
 import os
