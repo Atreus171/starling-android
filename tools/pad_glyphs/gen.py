@@ -123,6 +123,17 @@ def options_icon():
     return union(*parts)
 
 
+def touchpad_icon():
+    """A touchpad rectangle with the two fingers used to move its pointer."""
+    frame = rrect(9.0, 10.0, 23.0, 22.0, 1.8)
+    inside = rrect(10.6, 11.6, 21.4, 20.4, 0.8)
+    fingers = union(
+        rrect(13.1, 12.8, 14.8, 16.0, 0.7),
+        rrect(17.2, 12.8, 18.9, 16.0, 0.7),
+    )
+    return union(minus(frame, inside), fingers, rect(11.2, 17.4, 20.8, 18.8))
+
+
 D24, D22, BU, TR = G.DISC24, G.DISC22, G.BUMPER, G.TRIGGER
 FTOP, FBOT = 9.2, 22.2
 ICON = 0.28
@@ -141,6 +152,9 @@ GLYPHS = {
     'xb_menu': (D22, 32, menu_icon(), ICON),
     'psx_create': (D22, 32, create_icon(), ICON),
     'psx_options': (D22, 32, options_icon(), ICON),
+    'xb_touchpad': (D22, 32, touchpad_icon(), ICON),
+    'psx_touchpad': (D22, 32, touchpad_icon(), ICON),
+    'nx_touchpad': (D22, 32, touchpad_icon(), ICON),
 }
 
 if __name__ == '__main__' and any(argument.startswith('-') for argument in sys.argv[1:]):

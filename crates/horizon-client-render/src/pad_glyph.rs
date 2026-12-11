@@ -62,6 +62,7 @@ static ART: &[Art] = art![
     Xbox DPadDown "xb_down",
     Xbox DPadLeft "xb_left",
     Xbox DPadRight "xb_right",
+    Xbox Touchpad "xb_touchpad",
     PlayStation South "psx_cross",
     PlayStation East "psx_circle",
     PlayStation West "psx_square",
@@ -78,6 +79,7 @@ static ART: &[Art] = art![
     PlayStation DPadDown "psx_down",
     PlayStation DPadLeft "psx_left",
     PlayStation DPadRight "psx_right",
+    PlayStation Touchpad "psx_touchpad",
     Nintendo South "nx_b",
     Nintendo East "nx_a",
     Nintendo West "nx_y",
@@ -94,6 +96,7 @@ static ART: &[Art] = art![
     Nintendo DPadDown "nx_down",
     Nintendo DPadLeft "nx_left",
     Nintendo DPadRight "nx_right",
+    Nintendo Touchpad "nx_touchpad",
 ];
 
 /// Where the glyphs' pictures come from. The engine draws a glyph's picture only when a source
