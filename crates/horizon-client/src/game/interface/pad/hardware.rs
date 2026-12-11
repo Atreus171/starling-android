@@ -2,11 +2,11 @@
 //! own output over HID: rumble, adaptive triggers, lights, HD haptics and impulse triggers. A build
 //! without the feature (the server build) has the stub in pad.rs instead, and only `horizon-ctl
 //! pad`'s virtual pad.
-use crate::game::crossbow::DEFAULT_CROSSBOW_CHARGE_TICKS;
 use super::{
     super::{Game, Screen},
     Connection, PadEvent, Pads,
 };
+use crate::game::crossbow::DEFAULT_CROSSBOW_CHARGE_TICKS;
 use horizon_client::controller_ui::Device;
 use horizon_client::gamepad::{self, Button, GlyphStyle, PadState, Rumble, TriggerFeel};
 use horizon_dualsense::{touch, xbox};
@@ -228,6 +228,8 @@ fn apply_touch(state: &mut PadState, reader: Option<&touch::Reader>) {
     };
     let sample = reader.sample();
     state.touch = sample.at;
+    state.touch_landings = sample.landings;
+    state.motion = sample.motion;
     state.set(Button::Touchpad, sample.clicked);
 }
 
@@ -355,11 +357,7 @@ fn xbox_steps(
     impulse_strength: f32,
 ) -> Vec<(xbox::Motors, Duration)> {
     let triggers = |pulse: gamepad::Pulse| {
-        if impulse {
-            pulse.triggers
-        } else {
-            [0.0; 2]
-        }
+        if impulse { pulse.triggers } else { [0.0; 2] }
     };
     if matches!(rumble, Rumble::Hurt(_) | Rumble::BlockBroken)
         && let Some(p) = rumble.pulse()
@@ -383,10 +381,7 @@ fn xbox_steps(
         let all = xbox::Motors::levels(p.strong, p.weak, triggers(p));
         let mut steps = vec![(handles, Duration::from_millis(u64::from(lead)))];
         if p.millis > lead {
-            steps.push((
-                all,
-                Duration::from_millis(u64::from(p.millis - lead)),
-            ));
+            steps.push((all, Duration::from_millis(u64::from(p.millis - lead))));
         }
         return steps;
     }
@@ -794,7 +789,10 @@ impl PadRouter {
             return;
         };
         let shown = self.lights.iter_mut().find(|(pad, _)| *pad == id);
-        if shown.as_ref().is_some_and(|(_, colour)| *colour == lightbar) {
+        if shown
+            .as_ref()
+            .is_some_and(|(_, colour)| *colour == lightbar)
+        {
             return;
         }
         self.xbox[index].1.light(lightbar);
@@ -1439,9 +1437,10 @@ mod direct_output_tests {
         assert_eq!([on[1].0.left_trigger, on[1].0.right_trigger], [115, 115]);
         assert_eq!([on[1].0.strong, on[1].0.weak], [179, 166]);
         let off = xbox_steps(Rumble::BlockBroken, false, 1.0, 1.0);
-        assert!(off.iter().all(|(motors, _)| {
-            [motors.left_trigger, motors.right_trigger] == [0, 0]
-        }));
+        assert!(
+            off.iter()
+                .all(|(motors, _)| { [motors.left_trigger, motors.right_trigger] == [0, 0] })
+        );
         assert_eq!([off[0].0.strong, off[0].0.weak], [255, 255]);
     }
 
@@ -1459,7 +1458,11 @@ mod direct_output_tests {
         );
         // Zero on a strength stops that pair of motors.
         let quiet = xbox_steps(Rumble::BlockBroken, true, 0.0, 0.0);
-        assert!(quiet.iter().all(|(motors, _)| *motors == xbox::Motors::STOP));
+        assert!(
+            quiet
+                .iter()
+                .all(|(motors, _)| *motors == xbox::Motors::STOP)
+        );
     }
 
     #[test]

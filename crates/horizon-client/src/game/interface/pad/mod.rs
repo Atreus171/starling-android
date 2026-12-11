@@ -99,6 +99,12 @@ pub(super) struct Pads {
     pub(super) device: Option<Device>,
     /// Controllers that came and went at this game's own reader since the last poll.
     connections: Vec<Connection>,
+    /// The touchpad finger's landing: when, where, and whether it slid. A quick tap that
+    /// didn't slide clicks, as a laptop touchpad's tap-to-click does.
+    touch_tap: Option<(Instant, [f32; 2], bool)>,
+    /// The landing count the tap tracker last saw, so a lift and a new touch between polls
+    /// start a tap afresh instead of looking like a long slide.
+    touch_landing: u64,
     /// The right stick's turn still easing out under the cinematic camera.
     look: gamepad::SmoothLook,
     /// The cursor the pad drives in menus.
@@ -240,13 +246,7 @@ mod hardware {
         }
         pub(in crate::game) fn lend_output(&mut self, _: &mut Pads, _: PadId) {}
         pub(in crate::game) fn reclaim_output(&mut self, _: &mut Pads) {}
-        pub(in crate::game) fn play_rumbles(
-            &mut self,
-            _: &mut Pads,
-            _: Option<PadId>,
-            _: bool,
-        ) {
-        }
+        pub(in crate::game) fn play_rumbles(&mut self, _: &mut Pads, _: Option<PadId>, _: bool) {}
         pub(in crate::game) fn play_light(&mut self, _: &mut Pads, _: Option<PadId>) {}
         pub(in crate::game) fn report_status(&self, _: &mut Pads, _: Option<PadId>) {}
         pub(in crate::game) fn connected(&self, _: PadId) -> bool {
@@ -346,6 +346,47 @@ impl Pads {
         })
     }
 
+    /// A quick tap on the touchpad surface is a click, so the physical touchpad button is not
+    /// needed to pick things in menus. A slide is a drag, not a tap.
+    pub(super) fn touch_tap(&mut self, state: &mut PadState) {
+        /// How long a landing may stay down and still be a tap.
+        const TAP: Duration = Duration::from_millis(280);
+        /// How far a finger may slide and still be a tap, in touchpad units (0..1).
+        const SLOP: f32 = 0.03;
+        match state.touch {
+            Some(at) => {
+                // A landing the poll missed the lift for (a finger off and on between two
+                // reads) is a new touch: its jump isn't a slide, and its tap starts now.
+                if state.touch_landings != self.touch_landing {
+                    self.touch_landing = state.touch_landings;
+                    self.touch_tap = Some((Instant::now(), at, false));
+                    return;
+                }
+                match self.touch_tap {
+                    None => self.touch_tap = Some((Instant::now(), at, false)),
+                    Some((landed, from, slid)) => {
+                        // A finger held while the physical touchpad button is down, or one that
+                        // slides, is a drag/click, not a tap to click again on release.
+                        let slid = slid
+                            || state.held(Button::Touchpad)
+                            || (at[0] - from[0]).abs() > SLOP
+                            || (at[1] - from[1]).abs() > SLOP;
+                        self.touch_tap = Some((landed, from, slid));
+                    }
+                }
+            }
+            None => {
+                if let Some((landed, _, slid)) = self.touch_tap.take()
+                    && !slid
+                    && landed.elapsed() <= TAP
+                    && !state.held(Button::Touchpad)
+                {
+                    state.set(Button::Touchpad, true);
+                }
+            }
+        }
+    }
+
     /// The active pad is a Nintendo one going by its letters.
     fn by_letter(&self, settings: &gamepad::PadSettings) -> bool {
         settings.by_letter(self.style)
@@ -443,6 +484,17 @@ impl Game<'_> {
         self.ui.options.pad_glyphs = Glyphs::of(&self.settings.controller, self.pad.style);
         self.ui.options.pad_driving = self.pad.in_use && self.pad_focus_mode();
         let mut state = hardware.merge(&self.pad.injected);
+        if !self.settings.controller.touchpad {
+            state.touch = None;
+            state.set(Button::Touchpad, false);
+        }
+        if !self.settings.controller.motion_aim {
+            state.motion = [0.0; 3];
+        }
+        if self.settings.controller.touchpad {
+            // A tap of the surface is the touchpad's click, so menus need no physical press.
+            self.pad.touch_tap(&mut state);
+        }
         for button in std::mem::take(&mut self.pad.taps) {
             self.pad.injected.set(button, false);
         }
@@ -563,7 +615,11 @@ impl Game<'_> {
         self.pad.radial.cancel();
         self.direct_craft_stop();
         let held_sticks = [
-            self.pad_stick_held(0, self.pad.state.left, self.settings.controller.move_deadzone),
+            self.pad_stick_held(
+                0,
+                self.pad.state.left,
+                self.settings.controller.move_deadzone,
+            ),
             self.pad_stick_held(
                 1,
                 self.pad.state.right,
@@ -659,6 +715,11 @@ impl Game<'_> {
         // screen opened in between.
         let actions = if down {
             let mut actions = self.settings.controller.actions_of(button);
+            // The touchpad's click is a normal click when nothing is bound to it: a left click
+            // in play, as it is a left click in a menu. A binding still takes the button.
+            if actions.is_empty() && button == Button::Touchpad && playing {
+                actions.push("key.attack");
+            }
             // An opener sharing its button (marked in the binds list) has it to
             // itself wherever it can open, and gives it up elsewhere.
             if actions.contains(&gamepad::RADIAL) {
@@ -918,12 +979,25 @@ impl Game<'_> {
                 turn: &mut turn,
             });
         }
-        let turn = match turn {
+        let mut turn = match turn {
             Some([yaw, pitch]) if yaw.is_finite() && pitch.is_finite() => {
                 (yaw.clamp(-180.0, 180.0), pitch.clamp(-180.0, 180.0))
             }
             _ => gamepad::look_delta(axes, settings, seconds, scoping),
         };
+        // Motion aim belongs only to the controller input source, in first person, and only
+        // while the player is actually aiming with a bow, crossbow, trident, or spyglass. When the
+        // mouse takes over, the pad state may still hold the last gyro sample, but it must not
+        // turn the camera alongside mouse look.
+        if settings.motion_aim
+            && self.pad.in_use
+            && self.camera_type.is_first_person()
+            && self.motion_aiming()
+        {
+            let motion = gamepad::motion_delta(self.pad.state.motion, settings, seconds);
+            turn.0 += motion.0;
+            turn.1 += motion.1;
+        }
         // The cinematic camera eases the stick's turn in and out, as it does the mouse's.
         let (yaw, pitch) = self.pad.look.turn(turn, seconds, self.smooth_camera);
         if yaw == 0.0 && pitch == 0.0 {

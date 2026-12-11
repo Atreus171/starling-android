@@ -25,6 +25,12 @@ mod raw_windows;
 pub struct Sample {
     pub at: Option<[f32; 2]>,
     pub clicked: bool,
+    /// Gyro X/Y/Z, normalized from the controller's signed sensor words.
+    pub motion: [f32; 3],
+    /// How many times a finger has landed on the surface, counted across every report the
+    /// reader saw. A lift and a new touch between two reads still change it, so the client can
+    /// tell them from a slide.
+    pub landings: u64,
 }
 
 /// Which pad a reader follows: its ids, and which of several identical pads it is in the
@@ -180,7 +186,7 @@ fn read_loop(
             Ok(0) => {}
             Ok(n) => {
                 if let Some(now) = parse(target.vendor, target.product, &buf[..n]) {
-                    *sample.lock().unwrap_or_else(|p| p.into_inner()) = now;
+                    store(sample, now);
                 }
             }
             // Gone (unplugged, asleep): open it again.
@@ -247,7 +253,12 @@ pub fn dualshock(report: &[u8]) -> Option<Sample> {
         1920.0,
         920.0,
     );
-    Some(Sample { at, clicked })
+    Some(Sample {
+        at,
+        clicked,
+        motion: gyro(packet, 12),
+        landings: 0,
+    })
 }
 
 /// A DualSense's report: USB state 0x01 (the simple report of 10 or 78 bytes has no touchpad),
@@ -267,7 +278,35 @@ pub fn dualsense(report: &[u8]) -> Option<Sample> {
         1920.0,
         1070.0,
     );
-    Some(Sample { at, clicked })
+    Some(Sample {
+        at,
+        clicked,
+        motion: gyro(packet, 15),
+        landings: 0,
+    })
+}
+
+/// Store `now` in a reader's shared sample, counting a landing: a report with a finger where
+/// the one before it had none is a new touch, even when the client read none of the reports in
+/// between.
+pub(super) fn store(sample: &Mutex<Sample>, now: Sample) {
+    let mut shared = sample.lock().unwrap_or_else(|p| p.into_inner());
+    let landings = shared.landings + u64::from(now.at.is_some() && shared.at.is_none());
+    *shared = Sample { landings, ..now };
+}
+
+/// Read three little-endian signed gyro words. The values are normalized so the client can apply
+/// one sensitivity curve to DS4 and DualSense reports without claiming a unit calibration.
+fn gyro(packet: &[u8], offset: usize) -> [f32; 3] {
+    let mut out = [0.0; 3];
+    for (axis, value) in out.iter_mut().enumerate() {
+        let i = offset + axis * 2;
+        let Some(bytes) = packet.get(i..i + 2) else {
+            return [0.0; 3];
+        };
+        *value = f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0;
+    }
+    out
 }
 
 /// The first finger down on the surface, from its counter and three data bytes: the 12-bit x
@@ -388,6 +427,38 @@ mod tests {
         assert!(!dualshock(&ds4_usb(Some(0), 0, false)).unwrap().clicked);
         assert!(dualsense(&ds5_usb(Some(0), 0, true)).unwrap().clicked);
         assert!(!dualsense(&ds5_bt(Some(0), 0, false)).unwrap().clicked);
+    }
+
+    #[test]
+    fn reads_gyro_axes_from_both_families() {
+        let mut ds4 = ds4_usb(Some(0), 0, false);
+        ds4[13..15].copy_from_slice(&16384i16.to_le_bytes());
+        ds4[15..17].copy_from_slice(&(-8192i16).to_le_bytes());
+        assert_eq!(dualshock(&ds4).unwrap().motion, [0.5, -0.25, 0.0]);
+
+        let mut ds5 = ds5_usb(Some(0), 0, false);
+        ds5[16..18].copy_from_slice(&8192i16.to_le_bytes());
+        assert_eq!(dualsense(&ds5).unwrap().motion, [0.25, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_landing_the_client_never_saw_empty_still_counts() {
+        let sample = Mutex::new(Sample::default());
+        for (at, want) in [
+            (Some([0.2, 0.2]), 1),
+            (Some([0.3, 0.3]), 1), // a slide, not a new touch
+            (None, 1),             // lifted
+            (Some([0.8, 0.8]), 2), // touched again, elsewhere: the jump is no slide
+        ] {
+            store(
+                &sample,
+                Sample {
+                    at,
+                    ..Sample::default()
+                },
+            );
+            assert_eq!(sample.lock().unwrap().landings, want, "{at:?}");
+        }
     }
 
     #[test]

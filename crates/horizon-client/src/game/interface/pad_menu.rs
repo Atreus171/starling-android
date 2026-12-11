@@ -116,9 +116,12 @@ pub(super) struct MenuCursor {
     /// Where the pad put the pointer (GUI pixels); `None` while the mouse
     /// has it.
     pub(super) pos: Option<(f32, f32)>,
-    /// The touchpad's last position this screen saw (GUI pixels), so a finger
-    /// resting still doesn't keep moving the pointer.
+    /// The touchpad's last position this screen saw (0..1 on its surface), so a
+    /// slide from it moves the pointer relatively and a resting finger doesn't.
     touch: Option<(f32, f32)>,
+    /// The touchpad landing the pointer last followed: a lift and a new touch between two
+    /// polls is a new landing, whose jump is not a slide.
+    touch_landing: u64,
     /// The touchpad moved the pointer last. Regular menus keep showing and clicking that
     /// pointer instead of turning its absolute position into focus steps.
     touch_pointer: bool,
@@ -876,26 +879,19 @@ impl Game<'_> {
             }
             return Ok(());
         }
-        // On ordinary screens the touchpad is a mouse: its click lands at the absolute pointer,
-        // even though the same screen uses focus navigation for A and the D-pad. The on-screen
-        // keyboard remains focus-only and was handled above.
+        // On ordinary screens the touchpad is a mouse: its click lands where the pointer is,
+        // even though the same screen uses focus navigation for A and the D-pad. Touching the
+        // surface never teleports the pointer; a tap clicks in place. The on-screen keyboard
+        // remains focus-only and was handled above.
         if touch_click
-            && (self.pad.menu.touch_pointer || self.pad.state.touch.is_some())
-            && let Some(batch) = self.gui_batch()
+            && (self.pad.menu.touch_pointer
+                || self.pad.menu.pos.is_some()
+                || self.pad.state.touch.is_some())
+            && self.gui_batch().is_some()
         {
-            // Button edges are handled before `pad_menu_frame`; put a first touch at its
-            // absolute position before pressing, rather than clicking where the previous input
-            // source left the pointer.
-            if let Some(touch) = self.pad.state.touch {
-                let at = (
-                    touch[0].clamp(0.0, 1.0) * (batch.width - 1.0),
-                    touch[1].clamp(0.0, 1.0) * (batch.height - 1.0),
-                );
-                self.pad.menu.touch = Some(at);
-                self.pad.menu.touch_pointer = true;
-                self.pad_pointer_to(event_loop, at);
+            if self.pad.menu.pos.is_none() {
+                self.pad_take_pointer(event_loop);
             }
-            self.pad_take_pointer(event_loop);
             self.pad_pointer_button(event_loop, false, true);
             if field_at(&self.pad_targets(), self.cursor) {
                 self.pad_open_keyboard();
@@ -1585,37 +1581,48 @@ impl Game<'_> {
             self.settings.controller.look_deadzone,
         );
         let state = self.pad.state;
-        // The touchpad is absolute: the finger's place on its surface is its place on the
-        // window. Only a landing or a move drives the pointer, so a resting finger leaves it
-        // still. The on-screen keyboard is the one focus-only surface: there the nearest key
-        // takes focus.
+        // The touchpad is relative, as a laptop's: a slide moves the pointer by that much, so
+        // lifting a finger and touching elsewhere leaves the pointer where it was. The
+        // on-screen keyboard is focus-only: the nearest key to the moving pointer takes focus.
         let touching = state.touch.is_some();
         if let Some(touch) = state.touch
             && let Some(batch) = self.gui_batch()
         {
-            let at = (
-                touch[0].clamp(0.0, 1.0) * (batch.width - 1.0),
-                touch[1].clamp(0.0, 1.0) * (batch.height - 1.0),
-            );
-            let moved = self.pad.menu.touch.is_none_or(|was| {
-                (was.0 - at.0).abs() > 0.5 || (was.1 - at.1).abs() > 0.5
-            });
-            self.pad.menu.touch = Some(at);
-            if moved {
-                if self.pad.menu.osk.is_some() {
-                    self.pad.menu.touch_pointer = false;
-                    // The nearest target to the finger takes the focus.
-                    let centres: Vec<(f32, f32)> = targets.iter().map(Target::center).collect();
-                    if let Some(i) = snap::nearest(at, &centres, f32::INFINITY)
-                        && self.pad.menu.focus.map(|f| f.rect) != Some(targets[i].rect)
-                    {
-                        self.pad_focus_on(event_loop, targets[i]);
+            let at = (touch[0].clamp(0.0, 1.0), touch[1].clamp(0.0, 1.0));
+            let landing = state.touch_landings;
+            let fresh = landing != self.pad.menu.touch_landing;
+            self.pad.menu.touch_landing = landing;
+            // The landing itself doesn't move: only a slide from where the finger already was.
+            // A lift and a new touch between two polls also lands, even though the surface was
+            // never seen empty.
+            if let Some(was) = self.pad.menu.touch.replace(at)
+                && !fresh
+            {
+                let dx = (at.0 - was.0) * (batch.width - 1.0);
+                let dy = (at.1 - was.1) * (batch.height - 1.0);
+                if dx.abs() + dy.abs() > 0.01 {
+                    if self.pad.menu.pos.is_none() {
+                        // Show the pointer where the mouse left it, then slide from there:
+                        // a first slide must not jump onto a focus target.
+                        self.pad_pointer_to(event_loop, self.cursor);
                     }
-                } else {
-                    self.pad.menu.touch_pointer = true;
-                    self.pad.menu.glide = None;
-                    self.pad.menu.moving = false;
-                    self.pad_pointer_to(event_loop, at);
+                    let (x, y) = self.pad.menu.pos.unwrap_or(self.cursor);
+                    self.pad_pointer_to(event_loop, (x + dx, y + dy));
+                    if self.pad.menu.osk.is_some() {
+                        self.pad.menu.touch_pointer = false;
+                        // The nearest target to the moving pointer takes the focus.
+                        let centres: Vec<(f32, f32)> = targets.iter().map(Target::center).collect();
+                        let at = self.pad.menu.pos.unwrap_or(self.cursor);
+                        if let Some(i) = snap::nearest(at, &centres, f32::INFINITY)
+                            && self.pad.menu.focus.map(|f| f.rect) != Some(targets[i].rect)
+                        {
+                            self.pad_focus_on(event_loop, targets[i]);
+                        }
+                    } else {
+                        self.pad.menu.touch_pointer = true;
+                        self.pad.menu.glide = None;
+                        self.pad.menu.moving = false;
+                    }
                 }
             }
         } else if state.touch.is_none() {

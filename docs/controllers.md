@@ -622,19 +622,37 @@ Raw Input sink on Windows (a second HID reader there competes with Windows.Gamin
 through a shared HID reader elsewhere. They are the same reports gilrs reads, one byte in after
 the report ID over USB and further in over Bluetooth, parsed as SDL's `SDL_hidapi_ps4.c` and
 `SDL_hidapi_ps5.c` do. Only the first finger down is used.
+The feature is enabled by default and can be disabled in **Controller Settings > Motion >
+Touchpad** or with `touchpad:false`.
 
-- In a menu the finger's place on the surface is its place on the window: the pointer goes
-  there, and the click acts as A (a left click). A finger resting still moves nothing, so the
-  pointer stays where it was once the finger lifts. This remains a free pointer on screens where
-  A and the D-pad normally use focus navigation; touching does not turn into arrow steps. The
-  on-screen keyboard is the exception: the finger picks its nearest key.
-- In gameplay the surface does nothing and the click runs whatever action it is bound to, as
-  any other pad button does; Controller Settings > Bindings can put it on any action.
+- In a menu the surface is relative, as a laptop's: sliding a finger moves the pointer by that
+  much, and lifting it and touching elsewhere leaves the pointer where it was instead of
+  teleporting it. A quick tap that does not slide clicks where the pointer is, so the physical
+  touchpad button is not needed to pick things. The click acts as A (a left click). This remains
+  a free pointer on screens where A and the D-pad normally use focus navigation; touching does
+  not turn into arrow steps. The on-screen keyboard is the exception: the moving pointer picks
+  its nearest key, and a tap presses it.
+- In gameplay the surface does nothing; a tap or click is a normal left click (attack) unless
+  Controller Settings > Bindings puts the button on another action.
 - A finger on the surface holds the sticks off until it lifts. In splitscreen each player's
   touchpad only moves that player's view.
 - The DualSense over Bluetooth on Windows sends its simple report, which carries no touchpad,
   unless the pad is in its enhanced mode (`HORIZON_DUALSENSE_BT=1`, the same setting the output
   uses). The DualShock 4's Bluetooth reports always carry it.
+
+## Motion aim
+
+DualShock 4 and DualSense gyro reports can turn the camera while playing. The
+feature is off by default and is controlled by `motionAim` in
+`horizon-controller.txt`, or by **Controller Settings > Motion > Motion Aim**.
+It only acts in first person while the player is actually aiming with a bow,
+crossbow, trident, or spyglass. The pad's normalized
+gyro follows its real turn (about 2000 degrees a second at full scale, so the
+view turns as far as the pad does) and keeps the inversion settings of the
+right stick; it is not scaled by the stick's sensitivity, which would make a
+natural turn feel slow. Menus continue to use the touchpad pointer and do not
+turn from the gyro, and neither does the mouse/keyboard once it takes over. Each
+splitscreen player receives only the motion data from that player's pad.
 
 ## Glyphs
 

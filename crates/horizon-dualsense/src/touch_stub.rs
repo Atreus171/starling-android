@@ -6,6 +6,8 @@
 pub struct Sample {
     pub at: Option<[f32; 2]>,
     pub clicked: bool,
+    pub motion: [f32; 3],
+    pub landings: u64,
 }
 
 /// Which pad a reader follows.

@@ -209,7 +209,7 @@ fn publish(target: Target, now: Sample) {
             return false;
         };
         if subscription.target == target {
-            *sample.lock().unwrap_or_else(|p| p.into_inner()) = now;
+            super::store(&sample, now);
         }
         true
     });
