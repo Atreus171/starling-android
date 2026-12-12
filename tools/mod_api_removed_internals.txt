@@ -85,14 +85,9 @@ horizon_client::game::tnt::Game<'_>::prime_tnt_event_checked  #21954
 horizon_client::entry::horizon_look  #15407
 horizon_client_render::mesher::mod_geometry::Renderer  kind=struct  #19713
 horizon_client::game::native_hooks::Game<'_>::screen_menu  kind=method  #20038
-horizon_client::game::item_durability::Game<'_>::hurt_player_equipment  #21747
-horizon_client::game::pad::Game<'_>::poll_pads  #21747
-horizon_client::game::pad::Pads  kind=struct  #21747
 horizon_client::game::pad::Pads::player_replaced  #21747
-horizon_client::game::pad::hardware::PadRouter::play_rumbles  kind=method  cfg=feature = "controllers"  #21747
-horizon_client::game::remote::apply_packet::Game<'_>::apply_packet_body  #21747
+horizon_client::game::pad::Pads::health  kind=field  #21747
 horizon_client_input::gamepad::HealthWatch  kind=struct  #21747
-horizon_client_input::input_source::Feedback  kind=enum  #21747
 horizon_client::game::chat_filter  #21255
 horizon_client::game::chat_filter::BAN_REASON  #21255
 horizon_client::game::chat_filter::Game<'_>::chat_filter_command  #21255
