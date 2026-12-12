@@ -4517,7 +4517,7 @@ mod tests {
             pixels[(24 + x) * 4..(24 + x) * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
         }
         let result = super::resample_rgba(&pixels, 24, 24, 16, 16);
-        assert!(result.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(result.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
     }
     use super::*;
 
