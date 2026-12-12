@@ -617,7 +617,7 @@ impl PadRouter {
         // With impulse motors disabled, use gilrs' native force-feedback path for the grips.
         // Sending a four-channel Windows state with two channels zero produced much weaker
         // handles across several Xbox pads than their normal grip-only driver path.
-        if !impulse {
+        if !impulse && cfg!(windows) {
             if let Some(gilrs) = self.gilrs.as_mut() {
                 self.rumbles
                     .extend(pulses.into_iter().filter_map(|p| play_pulse(gilrs, id, p)));
@@ -649,11 +649,25 @@ impl PadRouter {
         }
         let open = self.xbox[index].1.open().is_some();
         for pulse in &pulses {
-            let triggers = if impulse { pulse.triggers } else { [0.0; 2] };
-            self.xbox[index].1.rumble(vec![(
-                xbox::Motors::levels(pulse.strong, pulse.weak, triggers),
-                Duration::from_millis(u64::from(pulse.millis)),
-            )]);
+            self.xbox[index]
+                .1
+                .rumble({
+                    let lead = pulse.millis.min(150);
+                    let handles = xbox::Motors::levels(pulse.strong, pulse.weak, [0.0; 2]);
+                    let all = xbox::Motors::levels(
+                        pulse.strong,
+                        pulse.weak,
+                        if impulse { pulse.triggers } else { [0.0; 2] },
+                    );
+                    let mut steps = vec![(handles, Duration::from_millis(u64::from(lead)))];
+                    if pulse.millis > lead {
+                        steps.push((
+                            all,
+                            Duration::from_millis(u64::from(pulse.millis - lead)),
+                        ));
+                    }
+                    steps
+                });
         }
         // A link still looking for the pad can't buzz this pulse yet: gilrs' force feedback
         // carries its grips now, and the link plays it too if the pad answers in time.
