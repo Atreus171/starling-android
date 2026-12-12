@@ -581,10 +581,21 @@ mod tests {
             Button::DPadLeft,
             Button::DPadRight,
         ];
+        // The DualShock 4 uses the same compact bar-shaped glyph for Share/Create
+        // and Options, so these two PlayStation assets intentionally share a file.
+        let intentional_shared = [(Button::Select, GlyphStyle::PlayStation, Button::Start)];
         for (i, art) in ART.iter().enumerate() {
             for other in ART[..i].iter().filter(|o| o.png == art.png) {
                 assert!(
-                    differs(art, other) && shared.contains(&art.button),
+                    (differs(art, other) && shared.contains(&art.button))
+                        || intentional_shared
+                            .iter()
+                            .any(|(button, family, other_button)| {
+                                art.family == *family
+                                    && other.family == *family
+                                    && ((art.button == *button && other.button == *other_button)
+                                        || (art.button == *other_button && other.button == *button))
+                            }),
                     "{} is {}",
                     art.sprite,
                     other.sprite
