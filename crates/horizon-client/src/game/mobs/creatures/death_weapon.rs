@@ -6,7 +6,7 @@ impl Game<'_> {
     pub(in crate::game) fn projectile_damage_kind(&self, shot: &Projectile) -> DamageKind {
         match shot.kind {
             ProjectileKind::Arrow { .. } => DamageKind::Arrow,
-            ProjectileKind::Trident => DamageKind::Trident,
+            ProjectileKind::Trident { .. } => DamageKind::Trident,
             ProjectileKind::SmallFireball | ProjectileKind::LargeFireball { .. } => {
                 DamageKind::Fireball
             }
@@ -29,10 +29,10 @@ impl Game<'_> {
         attack.projectile = Some(shot.id as i32);
         attack.projectile_is_arrow = matches!(
             shot.kind,
-            ProjectileKind::Arrow { .. } | ProjectileKind::Trident
+            ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. }
         );
         let weapon = shot.arrow.as_ref().and_then(|arrow| {
-            if matches!(shot.kind, ProjectileKind::Trident) {
+            if matches!(shot.kind, ProjectileKind::Trident { .. }) {
                 Some(&arrow.pickup_item)
             } else {
                 arrow.fired_from_weapon.as_ref()
@@ -87,7 +87,7 @@ impl Game<'_> {
         victim: Option<&str>,
         who: Who,
     ) -> f32 {
-        let trident = matches!(shot.kind, ProjectileKind::Trident);
+        let trident = matches!(shot.kind, ProjectileKind::Trident { .. });
         let base = match shot.kind {
             ProjectileKind::Arrow { base_damage, .. } => base_damage as f32,
             _ => 8.0,
@@ -115,8 +115,21 @@ impl Game<'_> {
                 .map(|m| m.kind.id.clone()),
             None => None,
         };
+        // `Enchantment.damageContext`: ORIGIN is the victim's position.
+        let origin = match who {
+            Who::Player => self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]),
+            Who::Mob(id) => self
+                .mobs
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| [m.position.x, m.position.y, m.position.z]),
+        };
         let ctx = horizon_client::enchant::EffectContext {
             this: victim,
+            origin,
             attacker: attacker_kind.as_deref(),
             direct_attacker: Some(if trident {
                 "minecraft:trident"
@@ -377,9 +390,23 @@ impl Game<'_> {
             match d {
                 drops::Drop::CarriedBlock(state) => {
                     // Enderman.dropCustomDeathLoot: spawnAtLocation for each
-                    // of the carried block's silk-touch drops.
+                    // of the carried block's silk-touch drops. The fake axe
+                    // is enchanted through the `enderman_loot_drop` provider
+                    // on the enderman's own random, as vanilla enchants it.
                     use horizon_client::mobs::enderman;
-                    let tool = enderman::carried_block_tool();
+                    let at_pos = [m.position.x, m.position.y, m.position.z];
+                    let mut tool = horizon_client::items::ItemStack::new("minecraft:diamond_axe", 1);
+                    let special = self.local_difficulty(at_pos).special();
+                    let picked = world_stations!(self).enchantments.enchant_from_provider(
+                        world_items!(self),
+                        "minecraft:enderman_loot_drop",
+                        &mut m.random,
+                        &tool,
+                        special,
+                    );
+                    for (enchantment, level) in picked {
+                        tool.enchant(&enchantment, level);
+                    }
                     let at = [m.position.x, m.position.y, m.position.z];
                     let drops = self.roll_block_loot(
                         at.map(|c| c.floor() as i32),

@@ -113,6 +113,8 @@ pub(crate) struct TestLevel {
     /// `Level.getWorldBorder`, for `within_world_border`: centred on the
     /// origin at vanilla's default size unless a test moves it.
     pub border: horizon_core::geometry::border::BorderGeometry,
+    /// `Level.getGameRules`.
+    pub rules: GameRules,
 }
 impl TestLevel {
     pub(super) fn new(b: &Behaviours) -> Self {
@@ -165,11 +167,15 @@ impl TestLevel {
                 29_999_984,
             )
             .unwrap(),
+            rules: GameRules::default(),
         }
     }
 }
 impl crate::level::BlockEntityNeighbors for TestLevel {}
 impl LevelAccess for TestLevel {
+    fn game_rules(&self) -> GameRules {
+        self.rules
+    }
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         self.cake_asks.set(self.cake_asks.get() + 1);
         self.cake_answer.unwrap_or(vanilla)
@@ -2728,6 +2734,61 @@ fn tnt_duper_3856_server_still_primes_each_powered_tnt() {
     }
 }
 
+/// With `tnt_explodes` off `TntBlock.prime` lights no fuse, and each caller
+/// does what vanilla's does with that answer: a powered TNT stays
+/// (`neighborChanged` removes it only after a prime), a TNT the fire burns is
+/// gone (`FireBlock.checkBurnOut` replaces it first), and a broken unstable
+/// TNT is gone (`playerWillDestroy`, then the break). No prime is announced,
+/// so nothing puts the burnt or broken TNT back.
+#[test]
+fn with_tnt_explodes_off_only_a_powered_tnt_stays() {
+    let mut w = world!();
+    w.level.rules.tnt_explodes = false;
+    w.floor(0, 10, "stone");
+    let air = w.b().air();
+    let tnt = w.id("tnt", &[]);
+    let powered = BlockPos::new(5, 1, 5);
+    w.put(powered.offset(1, 0, 0), w.id("redstone_block", &[]));
+    w.set(powered, tnt);
+    assert_eq!(
+        w.get(powered),
+        tnt,
+        "a refused prime leaves the powered TNT"
+    );
+
+    let unstable = BlockPos::new(-5, 1, -5);
+    w.put(unstable, w.id("tnt", &[("unstable", "true")]));
+    assert!(w.f.behaviours.player_destroy_block(
+        &mut w.level,
+        &mut w.ticks,
+        unstable,
+        false,
+        true,
+        None
+    ));
+    assert_eq!(w.get(unstable), air, "the broken unstable TNT is gone");
+
+    w.set(BlockPos::new(0, 0, 0), w.id("netherrack", &[]));
+    let burning = [BlockPos::new(1, 1, 0), BlockPos::new(-1, 1, 0)];
+    for pos in burning {
+        w.set(pos, tnt);
+    }
+    w.set(BlockPos::new(0, 1, 0), w.id("fire", &[]));
+    for _ in 0..4000 {
+        w.tick();
+    }
+    for pos in burning {
+        assert_ne!(w.get(pos), tnt, "the fire burned the TNT at {pos:?} away");
+    }
+    assert!(
+        !w.level
+            .events
+            .iter()
+            .any(|e| matches!(e, LevelEvent::PrimeTnt { .. })),
+        "no prime is announced with the rule off"
+    );
+}
+
 /// Breaking a wall torch next to a BUD-powered TNT updates the old block while
 /// the piston already holds its saved state. This vanilla duplication must
 /// continue to work on the server, without a second TNT from the client.
@@ -2808,30 +2869,46 @@ fn tnt_duper_3856_piston_keeps_original_and_primes_one_tnt() {
 }
 
 /// `TntBlock.prime` draws the push angle only in `new PrimedTnt`, i.e. after
-/// the `tnt_explodes` rule has accepted the prime. The level event must not
-/// consume that draw up front: with the rule off, vanilla leaves the level
-/// random untouched (and the TNT block in place).
+/// the `tnt_explodes` rule has accepted the prime: with the rule off, vanilla
+/// leaves the level random untouched.
 #[test]
-#[ignore = "daily"]
-fn a_tnt_prime_event_does_not_draw_the_level_random() {
+fn a_refused_tnt_prime_does_not_draw_the_level_random() {
     let mut w = world!();
     let mut control = world!();
+    w.level.rules.tnt_explodes = false;
     let pos = BlockPos::new(0, 1, 0);
     {
         let mut sim = w.b().sim(&mut w.level, &mut w.ticks);
-        sim.prime_tnt(pos);
+        assert!(!sim.prime_tnt(pos));
     }
     assert_eq!(
         w.level.random.next_double(),
         control.level.random.next_double(),
         "the refused prime advanced the level random"
     );
-    assert!(
-        w.level
-            .events
-            .iter()
-            .any(|e| { matches!(e, LevelEvent::PrimeTnt { pos: p } if *p == pos) }),
-        "the level event still names the TNT cell"
+}
+
+/// An accepted prime draws the push angle as it happens (`new PrimedTnt`), so
+/// a block update after it in the same tick sees the random one draw on.
+#[test]
+fn an_accepted_tnt_prime_draws_the_push_angle_as_it_primes() {
+    let mut w = world!();
+    let mut control = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    {
+        let mut sim = w.b().sim(&mut w.level, &mut w.ticks);
+        assert!(sim.prime_tnt(pos));
+    }
+    let expected = control.level.random.next_double() * f64::from(std::f32::consts::TAU);
+    let rot = w.level.events.iter().find_map(|e| match e {
+        LevelEvent::PrimeTnt { pos: p, rot } if *p == pos => Some(*rot),
+        _ => None,
+    });
+    assert_eq!(rot, Some(expected));
+    assert_eq!(
+        w.level.random.next_double(),
+        control.level.random.next_double(),
+        "the prime drew more than the push angle"
     );
 }
 
@@ -3120,7 +3197,7 @@ fn sculk_sensor_phases_and_signal() {
     w.set(pos, sensor);
     assert!(w.b().sculk_sensor_can_activate(w.get(pos)));
     w.f.behaviours
-        .sculk_sensor_activate(&mut w.level, &mut w.ticks, pos, 11);
+        .sculk_sensor_activate(&mut w.level, &mut w.ticks, pos, 11, None);
     assert_eq!(w.prop(pos, "sculk_sensor_phase"), "active");
     assert_eq!(w.prop(pos, "power"), "11");
     // The sensor powers the block below it from the top.
@@ -3152,7 +3229,7 @@ fn calibrated_sensor_is_active_for_ten_ticks() {
     let sensor = w.id("calibrated_sculk_sensor", &[("facing", "north")]);
     w.set(pos, sensor);
     w.f.behaviours
-        .sculk_sensor_activate(&mut w.level, &mut w.ticks, pos, 4);
+        .sculk_sensor_activate(&mut w.level, &mut w.ticks, pos, 4, None);
     for _ in 0..9 {
         w.tick();
     }
@@ -3212,7 +3289,7 @@ fn shrieker_responds_when_the_shriek_ends() {
     let shrieker = w.id("sculk_shrieker", &[("can_summon", "true")]);
     w.set(pos, shrieker);
     w.f.behaviours
-        .sculk_shrieker_shriek(&mut w.level, &mut w.ticks, pos);
+        .sculk_shrieker_shriek(&mut w.level, &mut w.ticks, pos, None);
     assert_eq!(w.prop(pos, "shrieking"), "true");
     for _ in 0..89 {
         w.tick();
@@ -3236,11 +3313,26 @@ fn catalyst_bloom_lasts_eight_ticks() {
     let catalyst = w.id("sculk_catalyst", &[]);
     w.set(pos, catalyst);
     w.f.behaviours
-        .sculk_catalyst_bloom(&mut w.level, &mut w.ticks, pos);
+        .sculk_catalyst_bloom(&mut w.level, &mut w.ticks, pos, None);
     assert_eq!(w.prop(pos, "bloom"), "true");
     for _ in 0..7 {
         w.tick();
     }
+    assert_eq!(w.prop(pos, "bloom"), "true");
+    w.tick();
+    assert_eq!(w.prop(pos, "bloom"), "false");
+}
+
+#[test]
+fn a_supplied_pulse_length_replaces_the_vanilla_one() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    let catalyst = w.id("sculk_catalyst", &[]);
+    w.set(pos, catalyst);
+    w.f.behaviours
+        .sculk_catalyst_bloom(&mut w.level, &mut w.ticks, pos, Some(2));
+    assert_eq!(w.prop(pos, "bloom"), "true");
+    w.tick();
     assert_eq!(w.prop(pos, "bloom"), "true");
     w.tick();
     assert_eq!(w.prop(pos, "bloom"), "false");
@@ -3270,6 +3362,151 @@ fn placing_and_breaking_report_the_affected_state() {
     assert!(w.level.events.iter().any(|e| matches!(
         e,
         LevelEvent::GameEvent { event: "minecraft:block_destroy", state: Some(s), .. } if *s == wool
+    )));
+}
+
+#[test]
+fn an_opening_eyeblossom_reports_the_state_it_left() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    w.put(pos, w.id("closed_eyeblossom", &[]));
+    w.level.day_time = 14_000;
+    w.level.events.clear();
+    let state = w.get(pos);
+    w.b()
+        .sim(&mut w.level, &mut w.ticks)
+        .eyeblossom_tick(state, pos, false);
+    let opened = w.id("open_eyeblossom", &[]);
+    assert_eq!(w.get(pos), opened);
+    assert!(w.level.events.iter().any(|e| matches!(
+        e,
+        LevelEvent::GameEvent { event: "minecraft:block_change", state: Some(s), pos: p, .. }
+        if *s == state && *p == pos
+    )));
+}
+
+#[test]
+fn a_dried_ghast_reports_the_hydration_it_left() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    for (hydration, wet, next) in [("0", "true", "1"), ("1", "false", "0")] {
+        let state = w.id(
+            "dried_ghast",
+            &[("hydration", hydration), ("waterlogged", wet)],
+        );
+        w.put(pos, state);
+        w.level.events.clear();
+        w.b()
+            .sim(&mut w.level, &mut w.ticks)
+            .dried_ghast_tick(state, pos);
+        let expected = w.id("dried_ghast", &[("hydration", next), ("waterlogged", wet)]);
+        assert_eq!(w.get(pos), expected);
+        assert!(w.level.events.iter().any(|e| matches!(
+            e,
+            LevelEvent::GameEvent { event: "minecraft:block_change", state: Some(s), pos: p, .. }
+            if *s == state && *p == pos
+        )));
+    }
+}
+
+#[test]
+fn a_hatching_turtle_egg_reports_its_states() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    w.put(BlockPos::new(0, 0, 0), w.id("sand", &[]));
+    // Inside the dawn window the hatch chance is 1.
+    w.level.day_time = 21_500;
+    let crack = |w: &mut World| {
+        let state = w.get(pos);
+        w.b()
+            .sim(&mut w.level, &mut w.ticks)
+            .turtle_egg_tick(state, pos);
+    };
+    let cracked = w.id("turtle_egg", &[("eggs", "1"), ("hatch", "1")]);
+    let fresh = w.id("turtle_egg", &[("eggs", "1"), ("hatch", "0")]);
+    w.put(pos, fresh);
+    w.level.events.clear();
+    crack(&mut w);
+    assert_eq!(w.get(pos), cracked);
+    assert!(w.level.events.iter().any(|e| matches!(
+        e,
+        LevelEvent::GameEvent { event: "minecraft:block_change", state: Some(s), pos: p, .. }
+        if *s == fresh && *p == pos
+    )));
+    let ripe = w.id("turtle_egg", &[("eggs", "1"), ("hatch", "2")]);
+    w.put(pos, ripe);
+    w.level.events.clear();
+    crack(&mut w);
+    assert!(w.level.events.iter().any(|e| matches!(
+        e,
+        LevelEvent::GameEvent { event: "minecraft:block_destroy", state: Some(s), pos: p, .. }
+        if *s == ripe && *p == pos
+    )));
+}
+
+#[test]
+fn turning_farmland_to_its_base_reports_the_base_state() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    let state = w.id("farmland", &[("moisture", "0")]);
+    w.put(pos, state);
+    w.level.events.clear();
+    w.b()
+        .sim(&mut w.level, &mut w.ticks)
+        .turn_to_base_block(pos, state);
+    let dirt = w.id("dirt", &[]);
+    assert_eq!(w.get(pos), dirt);
+    assert!(w.level.events.iter().any(|e| matches!(
+        e,
+        LevelEvent::GameEvent { event: "minecraft:block_change", state: Some(s), pos: p, .. }
+        if *s == dirt && *p == pos
+    )));
+}
+
+#[test]
+fn extracting_a_composter_reports_the_emptied_state() {
+    let mut w = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    w.put(pos, w.id("composter", &[("level", "7")]));
+    w.level.events.clear();
+    w.f.behaviours
+        .composter_extract(&mut w.level, &mut w.ticks, pos);
+    let emptied = w.id("composter", &[("level", "0")]);
+    assert_eq!(w.get(pos), emptied);
+    assert!(w.level.events.iter().any(|e| matches!(
+        e,
+        LevelEvent::GameEvent { event: "minecraft:block_change", state: Some(s), pos: p, .. }
+        if *s == emptied && *p == pos
+    )));
+}
+
+#[test]
+fn dripstone_turning_mud_to_clay_reports_the_clay_state() {
+    let mut w = world!();
+    let mud = BlockPos::new(0, 11, 0);
+    w.put(mud, w.id("mud", &[]));
+    w.put(BlockPos::new(0, 10, 0), w.id("dripstone_block", &[]));
+    w.put(
+        BlockPos::new(0, 9, 0),
+        w.id(
+            "pointed_dripstone",
+            &[("vertical_direction", "down"), ("thickness", "tip")],
+        ),
+    );
+    w.level.events.clear();
+    for _ in 0..200 {
+        if w.name(mud) == "clay" {
+            break;
+        }
+        w.b()
+            .random_tick(&mut w.level, &mut w.ticks, BlockPos::new(0, 9, 0));
+    }
+    let clay = w.id("clay", &[]);
+    assert_eq!(w.get(mud), clay);
+    assert!(w.level.events.iter().any(|e| matches!(
+        e,
+        LevelEvent::GameEvent { event: "minecraft:block_change", state: Some(s), pos: p, .. }
+        if *s == clay && *p == mud
     )));
 }
 
@@ -3503,6 +3740,30 @@ fn composter_fill_event_has_no_excluded_player() {
     assert!(w.level.events.iter().any(|event| matches!(
         event,
         LevelEvent::LevelEvent { id: 1500, pos: at, data: 1, source: None } if *at == pos
+    )));
+}
+
+#[test]
+fn composter_extract_posts_the_emptied_state() {
+    // `ComposterBlock.extractProduce` (the hand's and the villager's path)
+    // posts `gameEvent(BLOCK_CHANGE, pos, Context.of(<the level-0 state>))`,
+    // as the hopper's `empty` does: a listener sees the emptied state.
+    let mut w = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    w.put(pos, w.id("composter", &[("level", "8")]));
+    let empty = w.id("composter", &[("level", "0")]);
+    w.level.events.clear();
+    w.f.behaviours
+        .composter_extract(&mut w.level, &mut w.ticks, pos);
+    assert_eq!(w.get(pos), empty);
+    assert!(w.level.events.iter().any(|event| matches!(
+        event,
+        LevelEvent::GameEvent {
+            pos: at,
+            event: "minecraft:block_change",
+            state: Some(state),
+            ..
+        } if *at == pos && *state == empty
     )));
 }
 
@@ -3920,6 +4181,121 @@ fn dust_on_a_downward_piston_survives_extend_and_retract() {
         "the dust stays through the retract, got {}",
         w.name(dust)
     );
+}
+
+#[test]
+fn wire_uses_the_positioned_face_of_an_open_shulker_beside_it() {
+    // `RedstoneWireBlock.getConnectionState` asks the positioned neighbour
+    // whether the face toward the wire is sturdy, not its exported facts:
+    // an open shulker box's facts are a closed full cube, but only its base
+    // plate supports. Facing down, the plate is its top face, which holds
+    // the wire above it, while its west face is the open lid side.
+    let mut w = world!();
+    let wire_pos = BlockPos::new(0, 3, 0);
+    let relative = BlockPos::new(1, 3, 0);
+    let wire = w.id("redstone_wire", &[]);
+    w.put(wire_pos, wire);
+    w.put(BlockPos::new(1, 4, 0), wire);
+    w.put(BlockPos::new(1, 2, 0), w.id("stone", &[]));
+    let east = |w: &mut World<'_>| {
+        let connected =
+            w.f.behaviours
+                .sim(&mut w.level, &mut w.ticks)
+                .wire_connection_state(wire, wire_pos);
+        w.f.registry.state(connected).unwrap().properties["east"].clone()
+    };
+    w.put(relative, w.id("shulker_box", &[("facing", "down")]));
+    w.level.shulker_closed.insert(relative, false);
+    assert_eq!(east(&mut w), "side", "open box: the lid side is not sturdy");
+    w.level.shulker_closed.remove(&relative);
+    assert_eq!(east(&mut w), "up", "a shut box is a full cube");
+    w.put(relative, w.id("stone", &[]));
+    assert_eq!(east(&mut w), "up", "a plain neighbour is unchanged");
+}
+
+#[test]
+fn wire_climbs_beside_a_finishing_piston_base() {
+    // A retracting base is a `moving_piston` until it lands; a wire beside
+    // it asks the positioned block, whose shape while retracting is the
+    // extended base (no full top face here), and once progress reaches 1.0
+    // the finished base supports like the retracted full cube it is about
+    // to place. An extending head at 1.0 likewise sits in its cell, its
+    // front plate face full where the raw `moving_piston` facts say none.
+    let mut w = world!();
+    let relative = BlockPos::new(1, 3, 0);
+    let west_wire = BlockPos::new(0, 3, 0);
+    let east_wire = BlockPos::new(2, 3, 0);
+    let wire = w.id("redstone_wire", &[]);
+    let moving = w.id("moving_piston", &[("facing", "east"), ("type", "normal")]);
+    for pos in [west_wire, east_wire, BlockPos::new(1, 4, 0)] {
+        w.put(pos, wire);
+    }
+    w.put(BlockPos::new(1, 2, 0), w.id("stone", &[]));
+    w.put(relative, moving);
+    let side = |w: &mut World<'_>, pos: BlockPos, direction: &str| {
+        let connected =
+            w.f.behaviours
+                .sim(&mut w.level, &mut w.ticks)
+                .wire_connection_state(wire, pos);
+        w.f.registry.state(connected).unwrap().properties[direction].clone()
+    };
+    let base = w.id("piston", &[("facing", "east"), ("extended", "false")]);
+    for (progress, expected) in [(0.5, "none"), (1.0, "up")] {
+        w.ticks.add_moving_piston(
+            relative,
+            super::pistons::MovingPiston {
+                moved_state: base,
+                direction: Direction::East,
+                extending: false,
+                source: true,
+                progress,
+                progress_o: 0.0,
+                last_ticked: 0,
+                death_ticks: 0,
+                id: 0,
+            },
+        );
+        assert_eq!(
+            side(&mut w, west_wire, "east"),
+            expected,
+            "west wire at progress {progress}"
+        );
+        assert_eq!(
+            side(&mut w, east_wire, "west"),
+            expected,
+            "east wire at progress {progress}"
+        );
+        w.ticks.take_moving_piston(relative);
+    }
+    let head = w.id(
+        "piston_head",
+        &[("facing", "east"), ("short", "false"), ("type", "normal")],
+    );
+    for (progress, sturdy) in [(0.5, false), (1.0, true)] {
+        w.ticks.add_moving_piston(
+            relative,
+            super::pistons::MovingPiston {
+                moved_state: head,
+                direction: Direction::East,
+                extending: true,
+                source: true,
+                progress,
+                progress_o: 0.0,
+                last_ticked: 0,
+                death_ticks: 0,
+                id: 0,
+            },
+        );
+        {
+            let sim = w.b().sim(&mut w.level, &mut w.ticks);
+            assert_eq!(
+                sim.sturdy(relative, Direction::East),
+                sturdy,
+                "extending head at progress {progress}"
+            );
+        }
+        w.ticks.take_moving_piston(relative);
+    }
 }
 
 #[test]

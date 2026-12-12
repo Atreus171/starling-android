@@ -311,16 +311,27 @@ impl Game<'_> {
         // sends none: the game's own, plus the commands native mods own.
         let chat_tree = self.chat_tree_for(None);
         // Minecraft.services() has the keys wherever the game is played, single player's own
-        // server included: its guests' chat keys are checked against them.
+        // server included: its guests' chat keys are checked against the
+        // player-certificate keys, and remote profiles' `textures`
+        // properties against the profile-property keys.
         let services_keys = Arc::new(std::sync::Mutex::new(ServicesKeys::Pending));
         let slot = services_keys.clone();
         let _ = std::thread::Builder::new()
             .name("Services keys".into())
             .spawn(move || {
                 use horizon_server_files::profiles;
-                let keys = profiles::fetch_profile_key_keys(&profiles::discovery_url());
+                let keys = profiles::fetch_services_key_sets(&profiles::discovery_url());
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = match keys {
-                    Ok(keys) if !keys.is_empty() => ServicesKeys::Ready(keys),
+                    // Settled when either set landed, so profile-property
+                    // keys can settle skins even with no certificate keys;
+                    // `canValidateProfileKeys()` still checks the
+                    // player-certificate set alone downstream.
+                    Ok(sets)
+                        if !sets.player_certificate.is_empty()
+                            || !sets.profile_property.is_empty() =>
+                    {
+                        ServicesKeys::Ready(sets)
+                    }
                     Ok(_) => ServicesKeys::Missing,
                     Err(why) => {
                         log::error!("Horizon: {why}");
@@ -336,6 +347,7 @@ impl Game<'_> {
             session,
             external_server,
             brand: "unknown".into(),
+            brand_received: false,
             recipe_viewer: Default::default(),
             features: ["minecraft:vanilla".to_string()].into(),
             quiet_commands: false,
@@ -382,6 +394,7 @@ impl Game<'_> {
                 7,
             )),
             decoder: ChunkDecoder::new(),
+            chunk_batch: Default::default(),
             view_distance: self.settings.render_distance,
             simulation_distance: self.settings.simulation_distance,
             sequence: 0,
@@ -509,6 +522,9 @@ impl Game<'_> {
         self.perf.world_opening();
         self.world_biomes = None;
         self.world_biomes_base = None;
+        // The tables of a replay this one replaces: a recording without its own registries
+        // sets none.
+        self.set_server_items(None);
         let root = self.options.resources.clone();
         let builtin = builtin_registries(&root).ok_or("Resources are incomplete")?;
         let lang = Arc::new(horizon_client::net::load_language(&root));
@@ -586,7 +602,9 @@ impl Game<'_> {
         self.clear_waypoints();
         self.boss_overlay.reset();
         let chat_tree = self.chat_tree_for(None);
-        let services_keys = Arc::new(std::sync::Mutex::new(ServicesKeys::Ready(Vec::new())));
+        let services_keys = Arc::new(std::sync::Mutex::new(ServicesKeys::Ready(
+            ServicesKeySets::default(),
+        )));
 
         self.ui.registries.selector_tokens.clear();
         self.replay.connections += 1;
@@ -598,6 +616,7 @@ impl Game<'_> {
             session,
             external_server: false,
             brand: "horizon-studio".into(),
+            brand_received: true,
             recipe_viewer: Default::default(),
             features: ["minecraft:vanilla".to_string()].into(),
             quiet_commands: false,
@@ -608,7 +627,8 @@ impl Game<'_> {
             builtin: builtin.clone(),
             status: "Playing Studio Replay".into(),
             lang,
-            // A recording holds no configuration phase: the clocks `SetTime` names resolve here.
+            // For a recording that kept no registries, the clocks `SetTime` names resolve here;
+            // a kept configuration replaces these (`apply_replay_registries`).
             registries: Arc::new(super::super::replay::replay_dynamic_registries(
                 &self.ui.registries.clocks,
                 &builtin,
@@ -640,6 +660,7 @@ impl Game<'_> {
                 7,
             )),
             decoder: ChunkDecoder::new(),
+            chunk_batch: Default::default(),
             view_distance: self.settings.render_distance,
             simulation_distance: self.settings.simulation_distance,
             sequence: 0,
