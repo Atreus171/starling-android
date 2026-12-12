@@ -211,7 +211,7 @@ fn wait(stop: &Receiver<()>) -> bool {
 #[cfg(not(windows))]
 /// The `target`-th pad in the system's list. The gamepad collection leads the matches (a Sony
 /// pad also lists a vendor-specific interface), wired ones before a stale Bluetooth entry.
-fn find<'a>(api: &'a HidApi, target: Target) -> Option<&'a hidapi::DeviceInfo> {
+fn find(api: &HidApi, target: Target) -> Option<&hidapi::DeviceInfo> {
     let mut pads: Vec<&hidapi::DeviceInfo> = api
         .device_list()
         .filter(|d| d.vendor_id() == target.vendor && d.product_id() == target.product)
