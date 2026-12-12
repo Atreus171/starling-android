@@ -1089,15 +1089,17 @@ impl Game<'_> {
             .pad_xbox_output()
             .filter(|_| {
                 self.settings.controller.impulse_triggers
-                    || (cfg!(not(windows)) && self.pad.devices.dualshock)
+                    // macOS (and other non-Windows platforms) has no gilrs force-feedback
+                    // backend, so keep the HID grip path even when trigger motors are off.
+                    || cfg!(not(windows))
             })
         {
             // All four motors go through the pad's own output. The trigger motors have no other
             // path, and the handles ride along so the same pulse can't be cut: gilrs' force
             // feedback may overwrite its state, so one four-channel path owns a pulse while
-            // impulse triggers are enabled. With them disabled, the code falls through to
-            // gilrs' native, stronger grip-only path. A DualShock 4 drops trigger levels: it has
-            // no trigger motors.
+            // impulse triggers are enabled. On Windows, with them disabled, the code falls
+            // through to gilrs' native, stronger grip-only path. A DualShock 4 drops trigger
+            // levels: it has no trigger motors.
             describe("pad report");
             output.rumble(xbox_steps(
                 rumble,
