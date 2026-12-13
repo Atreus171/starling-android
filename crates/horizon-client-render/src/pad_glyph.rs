@@ -21,6 +21,7 @@ pub(crate) fn scale_one_images(
     for (name, w, h, data) in images {
         if !name.starts_with("horizon:gui/controller/")
             || animated.contains(name)
+            || name == pad_cursor::SPRITE
             || *w == 0
             || *h <= DRAWN_HEIGHT as u32
             || data.len() != (*w as usize) * (*h as usize) * 4
@@ -48,7 +49,7 @@ pub(crate) fn scale_one_images(
 /// The art's height as drawn, in GUI pixels. Its texture is twice that, so it maps pixel for pixel
 /// at GUI scale 2 and to whole pixels at 4; at scale 1 the atlas packs a copy already filtered to
 /// the size it shows there (`HudAtlas::at_scale_one`), which [`draw_tinted`] prefers.
-pub const DRAWN_HEIGHT: f32 = 16.0;
+const DRAWN_HEIGHT: f32 = 16.0;
 /// The clear edge the art has all round.
 const MARGIN: f32 = 2.0;
 /// How tall a glyph shows, art or key: the text line and 2 above and below it.
@@ -514,7 +515,13 @@ mod tests {
         let name = "horizon:gui/controller/example";
         let animated = "horizon:gui/controller/animated";
         let existing = format!("{name}@1x");
-        let images = vec![image(name), image(&existing), image(animated)];
+        let cursor = crate::pad_cursor::SPRITE;
+        let images = vec![
+            image(name),
+            image(&existing),
+            image(animated),
+            image(cursor),
+        ];
         let (_, names) = super::scale_one_images(&images, &[animated.to_owned()]);
         assert!(!names.contains_key(&existing));
         assert!(
@@ -523,6 +530,7 @@ mod tests {
                 .any(|(copy, base)| copy != &existing && base == name)
         );
         assert!(!names.values().any(|base| base == animated));
+        assert!(!names.values().any(|base| base == cursor));
     }
     use super::*;
 

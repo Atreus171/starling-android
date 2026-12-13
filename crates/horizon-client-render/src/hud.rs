@@ -533,9 +533,9 @@ pub(crate) fn resample_rgba(pixels: &[u8], w: u32, h: u32, tw: u32, th: u32) -> 
             }
             let texel = if alpha > 0.0 {
                 [
-                    (sum[0] / alpha) as u8,
-                    (sum[1] / alpha) as u8,
-                    (sum[2] / alpha) as u8,
+                    (sum[0] / alpha).round() as u8,
+                    (sum[1] / alpha).round() as u8,
+                    (sum[2] / alpha).round() as u8,
                     (alpha / count.max(1.0) * 255.0).round() as u8,
                 ]
             } else {
