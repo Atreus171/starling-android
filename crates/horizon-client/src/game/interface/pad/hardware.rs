@@ -573,8 +573,9 @@ impl PadRouter {
         }
     }
 
-    /// The router's own output for pad `id`, opened if the writer can drive it. `None` for a pad
-    /// with no output of its own (a DualSense, or one the writer can't reach).
+    /// The router's own Xbox-class output for pad `id`, opened if the writer can drive it. `None`
+    /// for a pad with no routed output of its own (currently a DualSense, or one the writer can't
+    /// reach).
     fn link(&mut self, id: PadId) -> Option<usize> {
         let target = self.gilrs.as_ref().and_then(|g| xbox_pad_target(g, id))?;
         // Open the pad on a frame it isn't vibrating too: a link started on the pulse's own
@@ -585,10 +586,10 @@ impl PadRouter {
                 if entry.1 != target {
                     *entry = (id, target, xbox::Link::start(target), Instant::now(), 0);
                     self.lights.retain(|(pad, _)| *pad != id);
-                } else if entry.2.open().is_none()
-                    && entry.4 < 5
-                    && entry.3.elapsed() >= Duration::from_secs(1)
-                {
+                } else if entry.2.open().is_some() {
+                    // A recovered link gets a fresh retry budget if it disappears again.
+                    entry.4 = 0;
+                } else if entry.4 < 5 && entry.3.elapsed() >= Duration::from_secs(1) {
                     entry.2.scan();
                     entry.3 = Instant::now();
                     entry.4 += 1;
@@ -659,9 +660,8 @@ impl PadRouter {
         }
     }
 
-    /// Hand a routed player's pad the lightbar colour its game worked out this frame. A guest's
-    /// game has no output of its own, and P1's is open only while it plays alone, so while
-    /// several play the router's link carries the colour.
+    /// Hand a routed Xbox-class player's pad the lightbar colour its game worked out this frame.
+    /// A DualSense has no routed lightbar output path yet.
     pub(in crate::game) fn play_light(&mut self, pads: &mut Pads, id: Option<PadId>) {
         let Some(lightbar) = pads.devices.routed_light.take() else {
             return;
@@ -670,6 +670,7 @@ impl PadRouter {
             return;
         };
         let Some(index) = self.link(id) else {
+            // DualSense and other non-Xbox pads have no router lightbar writer yet.
             return;
         };
         let shown = self.lights.iter_mut().find(|(pad, _)| *pad == id);
@@ -931,6 +932,8 @@ impl Game<'_> {
         let lights = self.settings.controller.lightbar != gamepad::Lightbar::Off;
         let lightbar = lightbar.filter(|_| lights);
         if routed {
+            // Keep the menu/off fallback for the next routed frame, just as solo play does.
+            self.pad.devices.shown_light = lightbar;
             self.pad.devices.routed_light = Some(lightbar);
             return;
         }
