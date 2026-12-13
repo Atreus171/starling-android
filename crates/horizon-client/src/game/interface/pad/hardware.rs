@@ -681,29 +681,32 @@ impl PadRouter {
         if pulses.is_empty() {
             return;
         }
-        let open = self.xbox[index].2.open().is_some();
         for pulse in &pulses {
             self.xbox[index].2.rumble({
-                let lead = pulse.millis.min(150);
-                let handles = xbox::Motors::levels(pulse.strong, pulse.weak, [0.0; 2]);
-                let all = xbox::Motors::levels(
-                    pulse.strong,
-                    pulse.weak,
-                    if impulse { pulse.triggers } else { [0.0; 2] },
-                );
-                let mut steps = vec![(handles, Duration::from_millis(u64::from(lead)))];
-                if pulse.millis > lead {
-                    steps.push((all, Duration::from_millis(u64::from(pulse.millis - lead))));
+                if pulse.strong == 0.0 && pulse.weak == 0.0 && impulse {
+                    vec![(
+                        xbox::Motors::levels(0.0, 0.0, pulse.triggers),
+                        Duration::from_millis(u64::from(pulse.millis)),
+                    )]
+                } else {
+                    let lead = pulse.millis.min(150);
+                    let handles = xbox::Motors::levels(pulse.strong, pulse.weak, [0.0; 2]);
+                    let all = xbox::Motors::levels(
+                        pulse.strong,
+                        pulse.weak,
+                        if impulse { pulse.triggers } else { [0.0; 2] },
+                    );
+                    let mut steps = vec![(handles, Duration::from_millis(u64::from(lead)))];
+                    if pulse.millis > lead {
+                        steps.push((all, Duration::from_millis(u64::from(pulse.millis - lead))));
+                    }
+                    steps
                 }
-                steps
             });
         }
-        // A link still looking for the pad can't buzz this pulse yet: gilrs' force feedback
-        // carries its grips now, and the link plays it too if the pad answers in time.
-        if !open && let Some(gilrs) = self.gilrs.as_mut() {
-            self.rumbles
-                .extend(pulses.into_iter().filter_map(|p| play_pulse(gilrs, id, p)));
-        }
+        // The Xbox link is exclusive. Do not also send this pulse through gilrs while WGI/HID is
+        // opening: the two backends can overwrite each other's state and make the strength
+        // intermittent. gilrs is used only by the no-link branch above.
     }
 
     /// Hand a routed Xbox-class player's pad the lightbar colour its game worked out this frame.
