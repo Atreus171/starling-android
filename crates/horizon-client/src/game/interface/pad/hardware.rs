@@ -649,12 +649,8 @@ impl PadRouter {
         // P1's turn lends its game the pad's own output, which plays the pulse on all four
         // motors already: opening the pad a second time here would fight it.
         if pads.devices.xbox_output.is_some() {
-            if !pulses.is_empty()
-                && let Some(gilrs) = self.gilrs.as_mut()
-            {
-                self.rumbles
-                    .extend(pulses.into_iter().filter_map(|p| play_pulse(gilrs, id, p)));
-            }
+            // The active output owns this pad. Sending the same pulse through gilrs here would
+            // overwrite the WGI/HID state, especially the short impulse-trigger pulse.
             return;
         }
         // With impulse motors disabled, use gilrs' native force-feedback path for the grips.
