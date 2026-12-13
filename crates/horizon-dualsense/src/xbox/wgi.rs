@@ -102,8 +102,22 @@ impl Pad {
     /// WGI is the fallback on a Windows installation without GameInput.
     pub fn write(&mut self, motors: Motors) -> windows::core::Result<()> {
         if let Some(gameinput) = &self.gameinput {
-            gameinput.write(motors);
-            Ok(())
+            match gameinput.write(motors) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    // GameInput can expose a device while its output interface is not ready.
+                    // In that case use the already-selected WGI gamepad for this report rather
+                    // than silently dropping the physical rumble.
+                    gameinput_log(format_args!("SetRumbleState failed: HRESULT {error:#010x}"));
+                    if let Some(gamepad) = &self.gamepad {
+                        gamepad.SetVibration(vibration(motors))
+                    } else {
+                        Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                            error,
+                        )))
+                    }
+                }
+            }
         } else if let Some(gamepad) = &self.gamepad {
             gamepad.SetVibration(vibration(motors))
         } else {
@@ -117,7 +131,7 @@ impl Drop for Pad {
         // The pad keeps the last levels while this object lives; quitting must not leave its
         // motors running.
         if let Some(gameinput) = &self.gameinput {
-            gameinput.write(Motors::STOP);
+            let _ = gameinput.write(Motors::STOP);
         } else if let Some(gamepad) = &self.gamepad {
             let _ = gamepad.SetVibration(vibration(Motors::STOP));
         }
@@ -337,15 +351,17 @@ impl GameInputPad {
         })
     }
 
-    fn write(&self, motors: Motors) {
-        type SetRumbleState = unsafe extern "system" fn(*mut c_void, *const GameInputRumbleParams);
+    fn write(&self, motors: Motors) -> Result<(), i32> {
+        type SetRumbleState =
+            unsafe extern "system" fn(*mut c_void, *const GameInputRumbleParams) -> i32;
         let params = gameinput_rumble(motors);
         // IGameInputDevice::SetRumbleState is vtable slot 10 in GameInput v0.
         // SAFETY: `device` is live and `params` has GameInputRumbleParams' C layout.
-        unsafe {
+        let result = unsafe {
             let set: SetRumbleState = std::mem::transmute(vtable_entry(self.inner.device.0, 10));
-            set(self.inner.device.0, &params);
-        }
+            set(self.inner.device.0, &params)
+        };
+        if result < 0 { Err(result) } else { Ok(()) }
     }
 }
 

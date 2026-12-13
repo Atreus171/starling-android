@@ -91,6 +91,10 @@ impl Game<'_> {
         self.screen == Screen::Inventory
             && self.title.is_none()
             && self.active_book() == Some(horizon_client::recipe_book::BookType::Crafting)
+            // The normal inventory already has the complete player preview, armor/offhand
+            // slots, 27-slot inventory and hotbar. Keep that path instead of replacing it with
+            // the smaller recipe-only controller panel.
+            && self.craft_size == 3
     }
 
     /// The vanilla screen of a crafting grid, with Console Crafting on: the left stick switches to
