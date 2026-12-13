@@ -597,6 +597,23 @@ mod tests {
     }
 
     #[test]
+    fn routed_glyphs_keep_previous_family_without_a_controller() {
+        let settings = PadSettings::default();
+        let (_, glyphs) = routed_glyphs(&settings, GlyphStyle::Nintendo, None);
+        assert_eq!(glyphs.family(), GlyphStyle::Nintendo);
+    }
+
+    #[test]
+    fn explicit_glyph_setting_wins_over_routed_device_family() {
+        let settings = PadSettings {
+            glyphs: GlyphStyle::PlayStation,
+            ..PadSettings::default()
+        };
+        let (_, glyphs) = routed_glyphs(&settings, GlyphStyle::Auto, Some(GlyphStyle::Xbox));
+        assert_eq!(glyphs.family(), GlyphStyle::PlayStation);
+    }
+
+    #[test]
     fn the_trigger_that_gave_a_pad_is_held_back_too() {
         assert!(!pressing(&PadState::default()));
         let trigger = PadState {
