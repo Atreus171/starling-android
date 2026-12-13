@@ -1765,14 +1765,12 @@ impl Rumble {
                 millis: (350.0 + 20.0 * amount).min(600.0) as u32,
             }),
             Rumble::Hurt(_) => None,
-            // Attack is the right trigger by default, but both thumbs are on the pad: the broken
-            // block buzzes all four motors. A wired Xbox pad proved that 120 ms can end while its
-            // grips are still spinning up, making identical writes feel random. Hold one fixed,
-            // moderate level for 250 ms so every motor reaches a perceptible speed and every block
-            // feels the same.
+            // Attack is the right trigger by default: a broken block uses only the two upper
+            // Impulse Trigger motors. Keeping the grips off avoids masking and irregular trigger
+            // output on Xbox HID reports.
             Rumble::BlockBroken => Some(Pulse {
-                strong: 0.7,
-                weak: 0.65,
+                strong: 0.0,
+                weak: 0.0,
                 triggers: [0.45, 0.45],
                 millis: 250,
             }),

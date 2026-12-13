@@ -276,7 +276,7 @@ fn xbox_steps(
         && let Some(p) = rumble.pulse()
     {
         let mut p = p.scaled(vibration, impulse_strength);
-        if !impulse {
+        if !impulse && !matches!(rumble, Rumble::BlockBroken) {
             // Turning the trigger motors off must not make the whole event faint. Give both
             // handles the maximum selected by the main vibration-strength slider; at 100% this
             // is the pad's full grip output, while lower player settings keep their squared
@@ -285,10 +285,14 @@ fn xbox_steps(
             p.strong = p.strong.max(handles);
             p.weak = p.weak.max(handles);
         }
-        // A block break is a single short event. Send all four motors in its first report:
-        // delaying the impulse triggers until a second HID report made them intermittent on
-        // Xbox pads. The lead is useful for a longer hurt pulse, where the grips otherwise get
-        // masked by the trigger motors.
+        // A block break uses only the two upper/Impulse Trigger motors. Sending grip output as
+        // well can mask or destabilize this short trigger pulse on Xbox HID output.
+        if matches!(rumble, Rumble::BlockBroken) {
+            return vec![(
+                xbox::Motors::levels(0.0, 0.0, triggers(p)),
+                Duration::from_millis(u64::from(p.millis)),
+            )];
+        }
         let Some(lead) = matches!(rumble, Rumble::Hurt(_)).then(|| p.millis.min(220)) else {
             return vec![(
                 xbox::Motors::levels(p.strong, p.weak, triggers(p)),
@@ -1351,13 +1355,13 @@ mod direct_output_tests {
         let on = xbox_steps(Rumble::BlockBroken, true, 1.0, 1.0);
         assert_eq!(on.len(), 1);
         assert_eq!([on[0].0.left_trigger, on[0].0.right_trigger], [115, 115]);
-        assert_eq!([on[0].0.strong, on[0].0.weak], [179, 166]);
+        assert_eq!([on[0].0.strong, on[0].0.weak], [0, 0]);
         let off = xbox_steps(Rumble::BlockBroken, false, 1.0, 1.0);
         assert!(
             off.iter()
                 .all(|(motors, _)| { [motors.left_trigger, motors.right_trigger] == [0, 0] })
         );
-        assert_eq!([off[0].0.strong, off[0].0.weak], [255, 255]);
+        assert_eq!([off[0].0.strong, off[0].0.weak], [0, 0]);
     }
 
     #[test]
@@ -1365,7 +1369,7 @@ mod direct_output_tests {
         let full = xbox_steps(Rumble::BlockBroken, true, 1.0, 1.0);
         // Half the handles, a quarter of the triggers, each squared (Pulse::scaled).
         let half = xbox_steps(Rumble::BlockBroken, true, 0.5, 0.25);
-        assert_eq!([half[0].0.strong, half[0].0.weak], [45, 41]);
+        assert_eq!([half[0].0.strong, half[0].0.weak], [0, 0]);
         assert_eq!([half[0].0.left_trigger, half[0].0.right_trigger], [7, 7]);
         // The pulse's length is its own, whatever the strengths.
         assert_eq!(
