@@ -285,11 +285,16 @@ fn xbox_steps(
             p.strong = p.strong.max(handles);
             p.weak = p.weak.max(handles);
         }
-        let lead = p.millis.min(if matches!(rumble, Rumble::Hurt(_)) {
-            220
-        } else {
-            150
-        });
+        // A block break is a single short event. Send all four motors in its first report:
+        // delaying the impulse triggers until a second HID report made them intermittent on
+        // Xbox pads. The lead is useful for a longer hurt pulse, where the grips otherwise get
+        // masked by the trigger motors.
+        let Some(lead) = matches!(rumble, Rumble::Hurt(_)).then(|| p.millis.min(220)) else {
+            return vec![(
+                xbox::Motors::levels(p.strong, p.weak, triggers(p)),
+                Duration::from_millis(u64::from(p.millis)),
+            )];
+        };
         let handles = xbox::Motors::levels(p.strong, p.weak, [0.0; 2]);
         let all = xbox::Motors::levels(p.strong, p.weak, triggers(p));
         let mut steps = vec![(handles, Duration::from_millis(u64::from(lead)))];
@@ -1344,10 +1349,9 @@ mod direct_output_tests {
     #[test]
     fn the_trigger_motors_follow_the_pulse_unless_turned_off() {
         let on = xbox_steps(Rumble::BlockBroken, true, 1.0, 1.0);
-        assert_eq!([on[0].0.left_trigger, on[0].0.right_trigger], [0, 0]);
+        assert_eq!(on.len(), 1);
+        assert_eq!([on[0].0.left_trigger, on[0].0.right_trigger], [115, 115]);
         assert_eq!([on[0].0.strong, on[0].0.weak], [179, 166]);
-        assert_eq!([on[1].0.left_trigger, on[1].0.right_trigger], [115, 115]);
-        assert_eq!([on[1].0.strong, on[1].0.weak], [179, 166]);
         let off = xbox_steps(Rumble::BlockBroken, false, 1.0, 1.0);
         assert!(
             off.iter()
@@ -1362,7 +1366,7 @@ mod direct_output_tests {
         // Half the handles, a quarter of the triggers, each squared (Pulse::scaled).
         let half = xbox_steps(Rumble::BlockBroken, true, 0.5, 0.25);
         assert_eq!([half[0].0.strong, half[0].0.weak], [45, 41]);
-        assert_eq!([half[1].0.left_trigger, half[1].0.right_trigger], [7, 7]);
+        assert_eq!([half[0].0.left_trigger, half[0].0.right_trigger], [7, 7]);
         // The pulse's length is its own, whatever the strengths.
         assert_eq!(
             half.iter().map(|step| step.1).sum::<Duration>(),

@@ -775,8 +775,10 @@ fn not_drawn(m: &Manifest) -> Option<&'static str> {
     )
 }
 
-/// A hash of the names, sizes and modification times of the pack's files and of its saved
-/// option values (`None` when the pack is unreadable).
+/// A hash of the names and contents of the pack's files and of its saved option values (`None`
+/// when the pack is unreadable). Content, rather than modification time, is intentional: shader
+/// editors and sync tools commonly touch every file while leaving its bytes unchanged, and using
+/// those timestamps would repeatedly rebuild an otherwise stable pack.
 pub(super) fn fingerprint(path: &Path) -> Option<u64> {
     fn walk(path: &Path, hasher: &mut std::hash::DefaultHasher) -> Option<()> {
         let meta = std::fs::metadata(path).ok()?;
@@ -792,8 +794,7 @@ pub(super) fn fingerprint(path: &Path) -> Option<u64> {
                 walk(&entry, hasher)?;
             }
         } else {
-            meta.len().hash(hasher);
-            meta.modified().ok()?.hash(hasher);
+            std::fs::read(path)?.hash(hasher);
         }
         Some(())
     }
