@@ -581,16 +581,8 @@ mod tests {
     #[test]
     fn each_players_view_keeps_its_controllers_glyph_family() {
         let settings = PadSettings::default();
-        let (_, p1) = routed_glyphs(
-            &settings,
-            GlyphStyle::Auto,
-            Some(GlyphStyle::Xbox),
-        );
-        let (_, p2) = routed_glyphs(
-            &settings,
-            GlyphStyle::Auto,
-            Some(GlyphStyle::PlayStation),
-        );
+        let (_, p1) = routed_glyphs(&settings, GlyphStyle::Auto, Some(GlyphStyle::Xbox));
+        let (_, p2) = routed_glyphs(&settings, GlyphStyle::Auto, Some(GlyphStyle::PlayStation));
 
         assert_eq!(p1.family(), GlyphStyle::Xbox);
         assert_eq!(p2.family(), GlyphStyle::PlayStation);
@@ -605,10 +597,8 @@ mod tests {
 
     #[test]
     fn explicit_glyph_setting_wins_over_routed_device_family() {
-        let settings = PadSettings {
-            glyphs: GlyphStyle::PlayStation,
-            ..PadSettings::default()
-        };
+        let mut settings = PadSettings::default();
+        settings.glyphs = GlyphStyle::PlayStation;
         let (_, glyphs) = routed_glyphs(&settings, GlyphStyle::Auto, Some(GlyphStyle::Xbox));
         assert_eq!(glyphs.family(), GlyphStyle::PlayStation);
     }
