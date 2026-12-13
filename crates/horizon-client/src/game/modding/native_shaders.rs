@@ -794,7 +794,7 @@ pub(super) fn fingerprint(path: &Path) -> Option<u64> {
                 walk(&entry, hasher)?;
             }
         } else {
-            std::fs::read(path)?.hash(hasher);
+            std::fs::read(path).ok()?.hash(hasher);
         }
         Some(())
     }
