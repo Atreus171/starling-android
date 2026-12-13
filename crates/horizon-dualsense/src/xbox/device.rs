@@ -129,10 +129,10 @@ enum Backend {
 impl Xbox {
     /// The pad `target` names, on the link it is on. Windows.Gaming.Input says which link the
     /// pad is on: a wired pad goes through it (its HID endpoint takes no report), and a paired
-    /// Bluetooth entry that Windows still lists after the cable goes in can't win. A pad on
-    /// Bluetooth takes its own HID report when that opens, as on Linux and macOS, and WGI
-    /// otherwise. A DualShock 4 never goes through WGI: its HID endpoint takes reports over both
-    /// links, so it is opened directly. [`Target::ANY`] keeps the old choice, the first
+    /// Bluetooth entry that Windows still lists after the cable goes in can't win. An Xbox pad
+    /// uses WGI on Windows for both links when available; HID is the fallback. A DualShock 4 never
+    /// goes through WGI: its HID endpoint takes reports over both links, so it is opened directly.
+    /// [`Target::ANY`] keeps the old choice, the first
     /// Microsoft Xbox One pad; a third-party target reaches WGI even though its ids aren't
     /// Microsoft's. `None` when there is none, an error when it can't be opened (Linux without
     /// access to its hidraw node).
@@ -222,25 +222,18 @@ impl Xbox {
                         report: Report::Sony,
                     }));
                 }
-                // Bluetooth: the pad's own report is the proven path for its triggers. WGI takes
-                // the pad when that endpoint can't be opened (another process holds it).
+                // Keep WGI as the one backend for Xbox pads on Windows, including Bluetooth.
+                // Falling through to HID here lets hidapi's overlapped Bluetooth write race the
+                // WGI/reader path and can produce ERROR_IO_PENDING while a vibration is playing.
                 Ok(Some(pad)) => {
-                    if let Some(info) = chosen
-                        && transport(info) == Transport::Bluetooth
-                        && let Ok(device) = info.open_device(api)
-                    {
-                        log_open(info, frame, Transport::Bluetooth, Report::Sony);
-                        return Some(Ok(Xbox {
-                            backend: Backend::Hid(device),
-                            transport: Transport::Bluetooth,
-                            frame,
-                            report: Report::Sony,
-                        }));
-                    }
-                    // Another process holds the endpoint (the launcher): WGI takes the pad.
+                    let transport = if pad.wireless() {
+                        Transport::Bluetooth
+                    } else {
+                        Transport::Usb
+                    };
                     return Some(Ok(Xbox {
                         backend: Backend::Wgi(pad),
-                        transport: Transport::Bluetooth,
+                        transport,
                         frame,
                         report: Report::Sony,
                     }));
