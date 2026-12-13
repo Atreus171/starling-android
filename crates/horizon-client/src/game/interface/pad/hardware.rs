@@ -648,7 +648,12 @@ impl PadRouter {
         };
         // P1's turn lends its game the pad's own output, which plays the pulse on all four
         // motors already: opening the pad a second time here would fight it.
-        if pads.devices.xbox_output.is_some() {
+        if pads
+            .devices
+            .xbox_output
+            .as_ref()
+            .is_some_and(|output| output.open().is_some())
+        {
             // The active output owns this pad. Sending the same pulse through gilrs here would
             // overwrite the WGI/HID state, especially the short impulse-trigger pulse.
             return;
@@ -920,10 +925,12 @@ impl Game<'_> {
         {
             self.pad.devices.output = Some(horizon_dualsense::Link::start());
         }
+        let routed = self.pad.feed.is_some() && self.pad.devices.gilrs.is_none();
         if self.pad.devices.xbox
             && self.pad.in_use
             && self.pad_has_window()
             && self.pad.devices.xbox_output.is_none()
+            && !routed
         {
             self.pad.devices.xbox_output = Some(xbox::Link::start(self.pad.devices.xbox_target));
         }
