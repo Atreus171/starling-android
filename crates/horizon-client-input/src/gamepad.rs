@@ -3250,7 +3250,7 @@ bind_key.hotbar.2:north
         // A broken block is felt in the two impulse triggers only.
         let broken = Rumble::BlockBroken.pulse().unwrap();
         assert_eq!(broken.triggers, [0.45, 0.45]);
-        assert_eq!(broken.strong, 0.0);\n        assert_eq!(broken.weak, 0.0);
+        assert_eq!(broken.strong, 0.0);`r`n        assert_eq!(broken.weak, 0.0);
         // A blast and a totem are felt in both.
         let blast = Rumble::Explosion {
             distance: 2.0,
