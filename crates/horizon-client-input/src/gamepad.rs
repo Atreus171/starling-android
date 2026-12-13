@@ -3163,10 +3163,10 @@ bind_key.hotbar.2:north
             None
         );
         let broken = Rumble::BlockBroken.pulse().unwrap();
-        // One fixed level, long enough for the grips to spin up.
+        // Block breaking uses the two impulse triggers only.
         assert_eq!(
             (broken.strong, broken.weak, broken.triggers, broken.millis),
-            (0.7, 0.65, [0.45, 0.45], 250)
+            (0.0, 0.0, [0.45, 0.45], 250)
         );
         // Shapes open at the pulse's strength and fade; nothing for what isn't felt.
         for rumble in [
@@ -3238,7 +3238,7 @@ bind_key.hotbar.2:north
         let split = Rumble::ItemStackSplit.pulse().unwrap();
         let broken = Rumble::BlockBroken.pulse().unwrap();
         assert!(split.millis < broken.millis);
-        assert!(split.strong < broken.strong);
+        assert_eq!(split.strong, 0.0);
         assert!(split.weak > 0.0 && split.triggers.iter().all(|t| *t > 0.0));
         // One flat step: nothing to fade out of in 90 ms.
         assert_eq!(Rumble::ItemStackSplit.shape().len(), 1);
@@ -3247,10 +3247,10 @@ bind_key.hotbar.2:north
 
     #[test]
     fn the_trigger_motors_buzz_where_the_action_is() {
-        // The broken block is felt in each grip and in each trigger.
+        // A broken block is felt in the two impulse triggers only.
         let broken = Rumble::BlockBroken.pulse().unwrap();
         assert_eq!(broken.triggers, [0.45, 0.45]);
-        assert!(broken.strong > 0.0 && broken.weak > 0.0);
+        assert_eq!(broken.strong, 0.0);\n        assert_eq!(broken.weak, 0.0);
         // A blast and a totem are felt in both.
         let blast = Rumble::Explosion {
             distance: 2.0,
