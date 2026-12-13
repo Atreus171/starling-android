@@ -3231,14 +3231,14 @@ bind_key.hotbar.2:north
         }
     }
 
-    /// One switch covers both Bedrock-like ticks (a broken block and a split); the split is
-    /// lighter and shorter than the block's.
+    /// One switch covers both Bedrock-like ticks (a broken block and a split); a split keeps
+    /// its grip vibration while a broken block uses impulse triggers only.
     #[test]
     fn a_split_buzzes_lighter_and_shorter_than_a_block() {
         let split = Rumble::ItemStackSplit.pulse().unwrap();
         let broken = Rumble::BlockBroken.pulse().unwrap();
         assert!(split.millis < broken.millis);
-        assert_eq!(split.strong, 0.0);
+        assert!(split.strong > 0.0 && split.weak > 0.0);
         assert!(split.weak > 0.0 && split.triggers.iter().all(|t| *t > 0.0));
         // One flat step: nothing to fade out of in 90 ms.
         assert_eq!(Rumble::ItemStackSplit.shape().len(), 1);
