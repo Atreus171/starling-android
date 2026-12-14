@@ -8863,6 +8863,12 @@ impl Game<'_> {
             self.apply_ui_settings();
         }
         self.follow_frame();
+        // Begin compiling the selected shader pack while the world-opening screen is still
+        // covering the frame. Otherwise the first gameplay frame can be shown without the pack
+        // while its pipelines compile in the background.
+        if self.title.is_none() && self.player.is_some() {
+            self.tick_shader_pack_loading();
+        }
         self.observe_screen();
         // `Gui.setScreen` clears the focus of the screen it leaves: a menu
         // that comes back starts with no widget highlighted.
@@ -9507,6 +9513,24 @@ impl Game<'_> {
         } else {
             self.shader_pack_inputs(camera, alpha as f32, &sky)
         };
+        if let Some(renderer) = &mut self.renderer
+            && renderer.shader_pack_loading()
+        {
+            // The pack was started from the level-loading screen but the server may finish
+            // first. Keep showing a loading frame instead of presenting the world without its
+            // shader for one or more redraws.
+            Self::draw_native_loading_overlay(
+                &mut hud,
+                &self.gui.atlas,
+                "",
+                0.0,
+                self.settings.file.bool("darkMojangStudiosBackground"),
+                mod_api::LoadingOverlayPhase::Startup,
+            );
+            pr.lap("pr_loading");
+            drop(prepare);
+            return renderer.render(&loading_frame(&hud));
+        }
         if !title {
             let (built, static_sections, visible_static_sections, static_stats) =
                 spans::time("entity_geometry", || {
