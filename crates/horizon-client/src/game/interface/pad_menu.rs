@@ -864,15 +864,15 @@ impl Game<'_> {
         }
         // A prompt over the screen answers first; no press reaches both.
         let prompt = self.prompt_open();
-        // Bindings, or the radial menu's opener row, waiting for a button: this one (B cancels).
+        // A pad-action binding accepts the button that was pressed. Escape or the UI's cancel
+        // control cancels without reserving any controller button.
         if !prompt
             && self.screen == Screen::Options
             && let Some(action) = self.ui.options.selected_pad_action.take()
         {
-            // B cancels, and so does a button the action can't take (the radial menu's
-            // opener under the selecting thumb or on B, `gamepad::opener_refused`): the binding
-            // stays.
-            if button != Button::East && self.settings.controller.can_bind(action, button) {
+            // A button the action can't take (the radial menu's opener under the selecting thumb
+            // or on B, `gamepad::opener_refused`) leaves the binding unchanged.
+            if self.settings.controller.can_bind(action, button) {
                 self.settings.controller.bind(action, Some(button));
             }
             return self.handle_option_events(vec![Event::Changed]);
