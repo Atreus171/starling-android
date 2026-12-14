@@ -442,24 +442,15 @@ impl Game<'_> {
     ///
     /// The first gameplay frame used to be the first place that called
     /// `shader_pack_inputs`, which let an unshaded world frame appear while the driver's
-    /// pipelines were compiling. The values are only used to drive pack setup here; the real
-    /// frame supplies the actual camera and sky values later.
+    /// pipelines were compiling. Only the pack's own setup runs here; per-frame input
+    /// collection (and the mod hooks it asks) stays in [`Self::shader_pack_inputs`].
     pub(super) fn tick_shader_pack_loading(&mut self) {
-        let _ = self.shader_pack_inputs(
-            glam::DVec3::ZERO,
-            0.0,
-            &horizon_client::environment::Sky::default(),
-        );
+        let _ = self.tick_shader_pack();
     }
 
-    /// Loads the pack for the current dimension when it changed, and returns this frame's
-    /// inputs to the pack's uniforms.
-    pub(super) fn shader_pack_inputs(
-        &mut self,
-        camera: glam::DVec3,
-        partial: f32,
-        sky: &horizon_client::environment::Sky,
-    ) -> PackInputs {
+    /// Loads or polls the pack for the current dimension when it changed, returning whether a
+    /// pack is picked and its inputs should be collected this frame.
+    fn tick_shader_pack(&mut self) -> bool {
         // A `shaders/` pack lights the faces itself unless `oldLighting=true`: sections mesh
         // without the game's face shading (the pack loaded or dropped below shows next frame).
         let pack_lighting = self.pack_ids.as_ref().is_some_and(|ids| !ids.old_lighting);
@@ -564,7 +555,7 @@ impl Game<'_> {
                 horizon_client::sprites::set_labpbr_maps(false);
                 self.reload_packs();
             }
-            return PackInputs::default();
+            return false;
         }
         let native = (dev_pack().is_none() && selected.starts_with("horizon:"))
             || horizon_shader_api::package::is_pack(&path);
@@ -756,8 +747,23 @@ impl Game<'_> {
                 // maps, rather than drawing a material shader with temporary stand-ins.
                 let _ = renderer.set_shader_pack(dimension, None, &[]);
                 self.reload_packs();
-                return PackInputs::default();
+                return false;
             }
+        }
+        true
+    }
+
+    /// Returns this frame's inputs to the picked pack's uniforms. The pack's own setup ran in
+    /// [`Self::tick_shader_pack`] (already this frame during level loading), so the per-frame
+    /// values and mod hooks here run once.
+    pub(super) fn shader_pack_inputs(
+        &mut self,
+        camera: glam::DVec3,
+        partial: f32,
+        sky: &horizon_client::environment::Sky,
+    ) -> PackInputs {
+        if !self.tick_shader_pack() {
+            return PackInputs::default();
         }
         let lerp = |(old, new): (f32, f32)| old + (new - old) * partial;
         let at = camera.floor().as_ivec3();
