@@ -438,6 +438,20 @@ pub(super) struct PackIds {
 }
 
 impl Game<'_> {
+    /// Starts or polls the selected pack while the world is still covered by its loading screen.
+    ///
+    /// The first gameplay frame used to be the first place that called
+    /// `shader_pack_inputs`, which let an unshaded world frame appear while the driver's
+    /// pipelines were compiling. The values are only used to drive pack setup here; the real
+    /// frame supplies the actual camera and sky values later.
+    pub(super) fn tick_shader_pack_loading(&mut self) {
+        let _ = self.shader_pack_inputs(
+            glam::DVec3::ZERO,
+            0.0,
+            &horizon_client::environment::Sky::default(),
+        );
+    }
+
     /// Loads the pack for the current dimension when it changed, and returns this frame's
     /// inputs to the pack's uniforms.
     pub(super) fn shader_pack_inputs(
