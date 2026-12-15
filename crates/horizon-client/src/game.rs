@@ -9518,6 +9518,7 @@ impl Game<'_> {
             self.shader_pack_inputs(camera, alpha as f32, &sky)
         };
         if !title
+            && self.screen == Screen::Playing
             && self.player.is_some()
             && let Some(renderer) = &mut self.renderer
             && renderer.shader_pack_loading()
@@ -9532,7 +9533,7 @@ impl Game<'_> {
                 &self.gui.atlas,
                 "",
                 0.0,
-                self.settings.file.bool("darkMojangStudiosBackground"),
+                true,
                 mod_api::LoadingOverlayPhase::Startup,
             );
             pr.lap("pr_loading");
