@@ -547,7 +547,8 @@ impl Game<'_> {
             );
         }
         if picked.is_empty() {
-            if horizon_client::sprites::labpbr_maps()
+            if !self.options.split_guest
+                && horizon_client::sprites::labpbr_maps()
                 && self.rest_loader.is_none()
                 && self.pack_reload.is_none()
                 && !self.pending_pack_reload
@@ -742,7 +743,8 @@ impl Game<'_> {
             && renderer.shader_pack_dimension() == Some(dimension)
         {
             let material_maps = renderer.shader_pack_material_maps();
-            if material_maps != horizon_client::sprites::labpbr_maps() {
+            if !self.options.split_guest && material_maps != horizon_client::sprites::labpbr_maps()
+            {
                 horizon_client::sprites::set_labpbr_maps(material_maps);
                 // Mark this dimension without a pack until the rebuilt renderer has its
                 // maps, rather than drawing a material shader with temporary stand-ins.
