@@ -570,6 +570,7 @@ impl Game<'_> {
             self.tick_native_shader_pack(&path);
         } else if let Some(renderer) = &mut self.renderer
             && renderer.shader_pack_dimension() != Some(dimension)
+            && !renderer.shader_pack_loading()
             && !refused(&path, fingerprint(&path))
         {
             let name = name.as_str();

@@ -2,7 +2,7 @@
 //! and of an inventory it drives (Horizon's; vanilla has no gamepad input). The game reads the facts
 //! from its own hit results and capabilities (`game/pad/guide.rs`); this turns them into rows, and
 //! places the rows around what was drawn.
-use crate::gamepad::{Button, GlyphOf, GuideDetail, MenuJob, PadSettings, Rect};
+use crate::gamepad::{GlyphOf, GuideDetail, MenuJob, PadSettings, Rect};
 
 /// What a use does, by what takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,13 +158,11 @@ impl Guide {
     }
 }
 
-/// The rows for these facts on these bindings. An unbound action has no row, and neither has one
-/// on Start, which is always pause.
+/// The rows for these facts on these bindings. An unbound action has no row. A bound Start is
+/// included too: gameplay dispatches its action, while an unbound Start remains pause.
 pub fn resolve(facts: &Facts, settings: &PadSettings) -> Guide {
     let row = |action: &'static str, caption: Option<&'static str>| {
-        settings
-            .binding(action)
-            .filter(|button| *button != Button::Start)?;
+        settings.binding(action)?;
         Some(Row::new(GlyphOf::Bound(action), caption?))
     };
     let player = !facts.spectator;
@@ -593,8 +591,8 @@ mod tests {
             rows(&guide.right, &settings),
             [(Button::North, "horizon.controller.guide.break")]
         );
-        // Start only ever pauses.
-        assert!(!captions(&guide.left).contains(&"key.jump"));
+        assert!(captions(&guide.left).contains(&"key.jump"));
+        assert_eq!(rows(&guide.left, &settings)[0], (Button::Start, "key.jump"));
     }
 
     #[test]

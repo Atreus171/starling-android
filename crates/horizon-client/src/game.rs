@@ -9533,7 +9533,7 @@ impl Game<'_> {
                 &self.gui.atlas,
                 "",
                 0.0,
-                self.settings.file.bool("darkMojangStudiosBackground"),
+                true,
                 mod_api::LoadingOverlayPhase::Startup,
             );
             pr.lap("pr_loading");
