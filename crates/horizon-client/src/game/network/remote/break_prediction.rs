@@ -3,7 +3,12 @@ use crate::game::is_game_master_block;
 
 impl Game<'_> {
     /// `MultiPlayerGameMode.destroyBlock`: the predicted break.
-    pub(super) fn predict_break(&mut self, pos: [i32; 3], state: BlockStateId, sequence: i32) {
+    pub(in crate::game) fn predict_break(
+        &mut self,
+        pos: [i32; 3],
+        state: BlockStateId,
+        sequence: i32,
+    ) {
         // `oldBlock instanceof GameMasterBlock && !player.canUseGameMasterBlocks()`: a command,
         // structure, jigsaw or test block stays, with no sound or particles, before
         // playerWillDestroy and setBlock. The caller's action still goes to the server, which
@@ -41,7 +46,13 @@ impl Game<'_> {
             }
         });
         if !changes.is_empty() {
-            self.with_player_block_edit(|g| g.predict_blocks(&changes, sequence));
+            let removed = self.with_player_block_edit(|g| {
+                g.predict_blocks(&changes, sequence);
+                g.world.block(pos[0], pos[1], pos[2]) != state
+            });
+            if removed {
+                self.native_client_player_destroyed_block(pos, state, None);
+            }
         }
         self.mining = None;
     }

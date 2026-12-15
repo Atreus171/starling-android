@@ -8,6 +8,7 @@ use horizon_client::{
     mobs::{Damage, DamageKind, MobEvent, NamedDamage, Who, finalize, spawn_rules},
     text::{self, Text},
 };
+use horizon_core::geometry::trig;
 use horizon_core::nbt::Tag;
 use horizon_core::random::RandomSource;
 use horizon_protocol::packets::play::{self, Clientbound as C};
@@ -242,8 +243,16 @@ impl Game<'_> {
             _ => by.and_then(|t| self.target_position(t)),
         };
         // Destruction can remove the target before its success message is built.
-        let discarded_name = matches!(target, Target::Item(_) | Target::Boat(_) | Target::Cart(_))
-            .then(|| self.target_name(target));
+        let discarded_name = matches!(
+            target,
+            Target::Item(_)
+                | Target::Boat(_)
+                | Target::Cart(_)
+                | Target::Frame(_)
+                | Target::Painting(_)
+                | Target::Cushion(_)
+        )
+        .then(|| self.target_name(target));
         let hurt = self.hurt_target(target, amount, &ty, by, cause, from);
         if !hurt {
             return Err(err("commands.damage.invulnerable", &[]));
@@ -356,6 +365,11 @@ impl Game<'_> {
                 let attack = self.current_attack();
                 self.for_player(target, |g| {
                     g.with_attack(attack, |g| {
+                        // Player.hurtServer's `abilities.invulnerable`, which
+                        // `#bypasses_invulnerability` passes.
+                        if g.spectator() && !g.bypasses_invulnerability(ty) {
+                            return false;
+                        }
                         if let Some(name) = named {
                             g.note_direct_entity(ty, name);
                         }
@@ -371,7 +385,10 @@ impl Game<'_> {
             Target::Mob(id) => {
                 let attacker = cause.or(by).and_then(|t| match t {
                     Target::Player | Target::Guest(_) => Some(Who::Player),
-                    Target::Mob(i) => Some(Who::Mob(i)),
+                    // An armor stand is a LivingEntity attacker: it is
+                    // recorded like a mob (shared entity id namespace), so
+                    // the victim saves its UUID as last_hurt_by_mob.
+                    Target::Mob(i) | Target::Stand(i) => Some(Who::Mob(i)),
                     _ => None,
                 });
                 let attacker_species = match attacker {
@@ -477,8 +494,141 @@ impl Game<'_> {
                 from,
             ),
             Target::Stand(id) => self.command_damage_stand(id, ty, cause.or(by)),
+            Target::Frame(id) => self.command_damage_frame(id, ty, cause.or(by)),
+            Target::Painting(id) => self.command_damage_painting(id, ty, cause.or(by)),
+            Target::Cushion(id) => self.command_damage_cushion(id, ty, cause.or(by)),
             _ => false,
         }
+    }
+
+    /// `Entity.isInvulnerableToBase` for a hanging decoration: its
+    /// `Invulnerable` tag, which `#bypasses_invulnerability` and a creative
+    /// player pass. The damage type, when the hit may go on.
+    fn hanging_damage_type(
+        &self,
+        id: u32,
+        damage_type: &str,
+        creative: bool,
+    ) -> Option<horizon_world::damage_source::DamageTypeId> {
+        let registry = &self.health_resources.damage;
+        let kind = registry.id(damage_type)?;
+        let invulnerable = self
+            .persist
+            .raw
+            .get(&id)
+            .is_some_and(|tag| horizon_client::entity_nbt::flag(tag, "Invulnerable"));
+        if invulnerable && !creative && !registry.in_tag(kind, "minecraft:bypasses_invulnerability")
+        {
+            return None;
+        }
+        Some(kind)
+    }
+
+    /// `BlockAttachedEntity.hurtServer`'s `mobGriefing` refusal of a mob's hit.
+    fn mob_griefing_refuses(&self, causing: Option<Target>) -> bool {
+        !self
+            .ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
+            && matches!(causing, Some(Target::Mob(_)))
+    }
+
+    /// `ItemFrame.hurtServer`: a filled frame gives its item up (unless the
+    /// source is an explosion, which breaks it whole); a fixed one only gives
+    /// way to a creative player or `#bypasses_invulnerability`.
+    fn command_damage_frame(
+        &mut self,
+        id: u32,
+        damage_type: &str,
+        causing: Option<Target>,
+    ) -> bool {
+        let Some(i) = self.item_frames.iter().position(|f| f.id == id) else {
+            return false;
+        };
+        let (creative, _) = self.causing_abilities(causing);
+        let Some(kind) = self.hanging_damage_type(id, damage_type, creative) else {
+            return false;
+        };
+        if self.item_frames[i].fixed {
+            // `ItemFrame.canHurtWhenFixed`, then `BlockAttachedEntity.hurtServer`.
+            if (!creative
+                && !self
+                    .health_resources
+                    .damage
+                    .in_tag(kind, "minecraft:bypasses_invulnerability"))
+                || self.mob_griefing_refuses(causing)
+            {
+                return false;
+            }
+            // `ItemFrame.dropItem` does nothing for a fixed frame: its item is
+            // removed with the frame, after the break is accepted.
+            return self.hit_frame_from(i, true, causing, creative);
+        }
+        // `ItemFrame.shouldDamageDropItem`: not an explosion, and something held.
+        let explosion = self
+            .health_resources
+            .damage
+            .in_tag(kind, "minecraft:is_explosion");
+        let with_frame = explosion || self.item_frames[i].item.is_none();
+        if with_frame && self.mob_griefing_refuses(causing) {
+            return false;
+        }
+        self.hit_frame_from(i, with_frame, causing, creative)
+    }
+
+    /// `BlockAttachedEntity.hurtServer` from `/damage` for a painting:
+    /// `Painting.hurtServer` kills it, then `dropItem` drops it.
+    fn command_damage_painting(
+        &mut self,
+        id: u32,
+        damage_type: &str,
+        causing: Option<Target>,
+    ) -> bool {
+        let Some(i) = self.paintings.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        let (creative, _) = self.causing_abilities(causing);
+        if self
+            .hanging_damage_type(id, damage_type, creative)
+            .is_none()
+            || self.mob_griefing_refuses(causing)
+        {
+            return false;
+        }
+        let by_player = matches!(causing, Some(Target::Player | Target::Guest(_)));
+        self.break_painting_by(i, by_player, causing)
+    }
+
+    /// `Cushion.hurtServer`: refused for a causing player who may not build or
+    /// may not interact there, else `BlockAttachedEntity.hurtServer`.
+    fn command_damage_cushion(
+        &mut self,
+        id: u32,
+        damage_type: &str,
+        causing: Option<Target>,
+    ) -> bool {
+        let Some(i) = self.cushions.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        let (creative, may_build) = self.causing_abilities(causing);
+        if self
+            .hanging_damage_type(id, damage_type, creative)
+            .is_none()
+            || self.mob_griefing_refuses(causing)
+        {
+            return false;
+        }
+        let pos = self.cushions[i].pos;
+        if matches!(causing, Some(Target::Player | Target::Guest(_)))
+            && (!may_build
+                || !self.may_interact_at(horizon_core::position::BlockPos::new(
+                    pos[0], pos[1], pos[2],
+                )))
+        {
+            return false;
+        }
+        self.break_cushion_by(i, causing);
+        true
     }
 
     /// `VehicleEntity.hurtServer`: report acceptance even when the vehicle survives.
@@ -590,6 +740,7 @@ impl Game<'_> {
             }
             hurt
         });
+        self.settle_creaking_hurt(id);
         // `getDamageAfterMagicAbsorb` and `actuallyHurt` credit the causing `ServerPlayer`
         // (`by <player>`), the player in place here, with what Resistance and absorption took.
         if damage.attacker == Some(Who::Player) {
@@ -1347,6 +1498,19 @@ impl Game<'_> {
                             AttributeWrite::Remove(modifier_id.clone()),
                         );
                         if removed != Some(true) {
+                            // `getAttributeInstance` creates the instance before
+                            // the remove fails: materialize it so a save packs it.
+                            if removed == Some(false)
+                                && let Some(base) = self.player.as_mut().and_then(|p| {
+                                    p.attributes.value(Some(key.clone()), ValueKind::Base).ok()
+                                })
+                            {
+                                let _ = self.write_attribute(
+                                    target,
+                                    attribute,
+                                    AttributeWrite::Base(base),
+                                );
+                            }
                             return Err(text_error(
                                 "commands.attribute.failed.no_modifier",
                                 &[
@@ -1534,6 +1698,18 @@ impl Game<'_> {
                             AttributeWrite::Remove(modifier_id.clone()),
                         );
                         if removed != Some(true) {
+                            if removed == Some(false) {
+                                let base = self
+                                    .mobs
+                                    .iter()
+                                    .find(|m| m.id == mob_id)
+                                    .map_or(0.0, |m| finalize::made_base(m, attr));
+                                let _ = self.write_attribute(
+                                    target,
+                                    attribute,
+                                    AttributeWrite::Base(base),
+                                );
+                            }
                             return Err(no_modifier);
                         }
                         Ok(Some((
@@ -1625,6 +1801,36 @@ impl Game<'_> {
                 .mobs
                 .iter()
                 .any(|m| m.id == id && m.species() == horizon_client::mobs::Species::SulfurCube)
+    }
+    /// The base of `attribute` on the target's live map (the record the
+    /// save packs), for a mob or an armor stand: a loaded base there beats
+    /// the command map's supplier default. None for other targets, or when
+    /// the type has no such attribute.
+    fn live_attribute_base(&self, target: Target, attribute: &str) -> Option<f64> {
+        let catalog = self.motion.attributes.clone();
+        match target {
+            Target::Mob(id) => {
+                let m = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
+                m.extra.live.read(
+                    &catalog,
+                    &m.kind.id,
+                    attribute,
+                    ValueKind::Base,
+                    || {
+                        crate::entity_nbt::attribute_entries(m)
+                            .into_iter()
+                            .map(|(_, entry)| entry)
+                            .collect()
+                    },
+                )
+            }
+            Target::Stand(id) => {
+                let a = self.armor_stands.iter().find(|a| a.id == id)?;
+                a.live
+                    .read(&catalog, "minecraft:armor_stand", attribute, ValueKind::Base, Vec::new)
+            }
+            _ => None,
+        }
     }
     /// AttributeCommand on a living entity through its generic attribute map.
     fn generic_attribute(
@@ -1760,8 +1966,20 @@ impl Game<'_> {
                 )
             }
             "attribute.modifier.remove" => {
+                // The command map starts from supplier defaults; a loaded
+                // non-default base lives on the live map the save packs, so
+                // the materialized instance takes its base from there.
+                let cmd_base = map.base_value(key).unwrap_or(0.0);
+                let base = self
+                    .live_attribute_base(target, attribute)
+                    .unwrap_or(cmd_base);
                 let write = AttributeWrite::Remove(modifier_id.to_owned());
-                if self.write_attribute(target, attribute, write) != Some(true) {
+                let removed = self.write_attribute(target, attribute, write);
+                if removed != Some(true) {
+                    if removed == Some(false) {
+                        let _ =
+                            self.write_attribute(target, attribute, AttributeWrite::Base(base));
+                    }
                     return Err(no_modifier());
                 }
                 (
@@ -2380,7 +2598,8 @@ impl Game<'_> {
                     TeleportMotion::Stop,
                 )?
             {
-                self.teleport_to(t, to, None, false);
+                // SpreadPlayersCommand passes resetCamera=true.
+                self.teleport_to(t, to, None, false, true);
                 self.teleport_stops(t);
             }
             let closest = points
@@ -2417,9 +2636,7 @@ impl Game<'_> {
     fn spread_spawn_y(&mut self, p: [f64; 2], max_y: i32) -> Option<i32> {
         let (x, z) = (p[0].floor() as i32, p[1].floor() as i32);
         let chunk = (x >> 4, z >> 4);
-        // Level.isInValidBoundsHorizontal checks ChunkPyramid.MAX_CHUNK_COORDINATE_VALUE.
-        const MAX_CHUNK_COORDINATE: i32 = 2_097_061;
-        if chunk.0.abs().max(chunk.1.abs()) > MAX_CHUNK_COORDINATE {
+        if !horizon_client::streaming::chunk_pos_is_valid(chunk.0, chunk.1) {
             return None;
         }
         if !self.streaming.load_full_chunk(&mut self.world, chunk) {
@@ -2494,11 +2711,11 @@ fn text_error(key: &str, args: &[Text]) -> horizon_client::command::CommandError
 pub(super) fn look_at(from: [f64; 3], to: [f64; 3]) -> [f32; 2] {
     let (dx, dy, dz) = (to[0] - from[0], to[1] - from[1], to[2] - from[2]);
     let horizontal = (dx * dx + dz * dz).sqrt();
-    // `Entity.lookAt` turns radians to degrees with the float constant
-    // `57.2957763671875`, not `Math.toDegrees`.
-    let pitch = wrap_degrees((-(dy.atan2(horizontal) * 57.295_776_367_187_5)) as f32);
-    let yaw = (dz.atan2(dx) * 57.295_776_367_187_5) as f32 - 90.0;
-    [wrap_degrees(yaw), pitch]
+    // `Entity.lookAt`: `Mth.atan2` times the folded `Mth.RAD_TO_DEG`, cast
+    // to float, then `Mth.wrapDegrees`, as `CommandSourceStack.facing` does.
+    let pitch = wrap_degrees(-trig::atan2_degrees(dy, horizontal));
+    let yaw = wrap_degrees(trig::atan2_degrees(dz, dx) - 90.0);
+    [yaw, pitch]
 }
 
 #[path = "attribute_gear.rs"]
@@ -2657,7 +2874,12 @@ mod tests {
     fn a_liquid_ground_is_unsafe_for_spreadplayers_even_in_the_teleport_tag() {
         assert!(!spread_position_safe("minecraft:water", 63, 64, true));
         assert!(!spread_position_safe("minecraft:lava", 63, 64, true));
-        assert!(!spread_position_safe("minecraft:bubble_column", 63, 64, true));
+        assert!(!spread_position_safe(
+            "minecraft:bubble_column",
+            63,
+            64,
+            true
+        ));
         assert!(spread_position_safe("minecraft:stone", 63, 64, true));
         assert!(!spread_position_safe("minecraft:stone", 63, 64, false));
         assert!(!spread_position_safe("minecraft:stone", 64, 64, true));
@@ -3143,7 +3365,10 @@ mod vehicle_damage_command_tests {
 
 impl Game<'_> {
     /// `PoiTypes`: the point of interest type of a block state.
-    pub(super) fn poi_type(&self, state: horizon_world::registry::BlockStateId) -> Option<&str> {
+    pub(in crate::game) fn poi_type(
+        &self,
+        state: horizon_world::registry::BlockStateId,
+    ) -> Option<&str> {
         let table = &self.stations().professions;
         let state = self.pack.assets.registry.state(state)?;
         table.pois.name(table.pois.classify(state)?)

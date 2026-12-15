@@ -331,7 +331,7 @@ impl Game<'_> {
             items: self.items(),
             recipes: self.recipes(),
             brewing: &self.stations().brewing,
-            banners: &self.stations().banners,
+            banners: self.active_banners(),
             station_recipes: &self.stations().recipes,
             stonecutting: None,
             enchantments: &self.stations().enchantments,
@@ -342,6 +342,7 @@ impl Game<'_> {
             can_equip: None,
             known_recipes: Some(&g.recipe_book),
             slot_rules: Some(self),
+            item_names: Some(self),
         };
         let mut menu = Menu::new(Kind::Merchant);
         menu.set_registry_id(Some("minecraft:merchant"));
@@ -760,6 +761,9 @@ impl Game<'_> {
                 host.play
                     .iter()
                     .filter_map(|(conn, p)| {
+                        if self.player_tick_canceled(*conn) {
+                            return None;
+                        }
                         let gm = p.merchant.as_ref()?;
                         let id = gm.merchant.mob?;
                         let g = host
@@ -883,7 +887,8 @@ impl Game<'_> {
             session.selection_hint = session
                 .selection_hint
                 .min(session.offers.len().saturating_sub(1));
-            let sound_time = std::mem::replace(&mut session.ambient_sound_time, -80);
+            let reset = session.ambient_sound_interval.wrapping_neg();
+            let sound_time = std::mem::replace(&mut session.ambient_sound_time, reset);
             menu.merchant_update(env);
             if let Some(session) = menu.merchant.as_mut() {
                 session.ambient_sound_time = sound_time;
