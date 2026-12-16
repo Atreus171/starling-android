@@ -404,9 +404,7 @@ static LABPBR_MAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// textures. Native material stages and terrain shader packs read them; without a pack they cost
 /// neither loading time nor video memory.
 pub fn set_labpbr_maps(on: bool) {
-    let bit = 1u32
-        .checked_shl(horizon_hooks::seat() as u32)
-        .unwrap_or(0);
+    let bit = 1u32.checked_shl(horizon_hooks::seat() as u32).unwrap_or(0);
     if on {
         LABPBR_MAPS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
     } else {
@@ -415,9 +413,7 @@ pub fn set_labpbr_maps(on: bool) {
 }
 /// Whether resource loads read the LabPBR maps (`set_labpbr_maps`).
 pub fn labpbr_maps() -> bool {
-    let bit = 1u32
-        .checked_shl(horizon_hooks::seat() as u32)
-        .unwrap_or(0);
+    let bit = 1u32.checked_shl(horizon_hooks::seat() as u32).unwrap_or(0);
     LABPBR_MAPS.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
 }
 /// The LabPBR maps' budget in bytes from the `pbrBudgetMiB` setting (0 follows the block
