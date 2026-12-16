@@ -407,6 +407,13 @@ fn send_bluetooth<E: std::fmt::Display>(
 ) -> std::result::Result<(), E> {
     match interrupt(report) {
         Ok(()) => Ok(()),
+        Err(interrupt) if io_pending(&interrupt) => {
+            // Windows hidapi uses an overlapped write for some Bluetooth HID stacks. The
+            // write has already been accepted by the driver when it returns
+            // ERROR_IO_PENDING; treating that status as a failed endpoint makes the writer
+            // close the pad and immediately lose rumble.
+            Ok(())
+        }
         Err(interrupt) => match control(report) {
             Ok(()) => {
                 // A stack that needs the control pipe is unusual: say so once, not per report.
@@ -421,6 +428,16 @@ fn send_bluetooth<E: std::fmt::Display>(
             Err(_) => Err(interrupt),
         },
     }
+}
+
+/// Whether a Windows overlapped HID write was accepted and is still completing.
+///
+/// hidapi 2.6 exposes the Windows error as text rather than preserving its numeric code in
+/// `HidError`, so keep this narrow to the documented `ERROR_IO_PENDING` value.
+#[cfg(any(windows, test))]
+fn io_pending(error: &impl std::fmt::Display) -> bool {
+    let error = error.to_string().to_ascii_lowercase();
+    error.contains("0x000003e5") || error.contains("error_io_pending")
 }
 
 /// Everywhere else the interrupt-out pipe is the path hidapi and SDL take, and it delivers.
@@ -1081,6 +1098,28 @@ mod tests {
                 ("control", b"report".to_vec()),
             ]
         );
+    }
+
+    /// Windows reports an overlapped Bluetooth write as pending after accepting it; that is
+    /// success, not a reason to retry on the control pipe or close the pad.
+    #[test]
+    fn an_overlapped_bluetooth_write_counts_as_delivered() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = send_bluetooth(
+            b"report",
+            |report| {
+                calls.borrow_mut().push(("interrupt", report.to_vec()));
+                Err::<(), &str>(
+                    "hidapi error: hid_write/WaitForSingleObject: (0x000003E5) Operation pending",
+                )
+            },
+            |report| {
+                calls.borrow_mut().push(("control", report.to_vec()));
+                Ok::<(), &str>(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(*calls.borrow(), vec![("interrupt", b"report".to_vec())]);
     }
 
     /// Sony's pad lists a serial; the pad a player reported — a generic "HID-compliant game
