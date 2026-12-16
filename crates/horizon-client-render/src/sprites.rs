@@ -394,6 +394,10 @@ pub fn set_texture_budget(mib: u32) {
 /// (`set_labpbr_maps`). The sprite loader is shared by all games, but each renderer has its own
 /// shader-pack material state, so this must not be a single process-wide flag.
 static LABPBR_MAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Seat used by pack-reload workers and their child threads while selecting which LabPBR maps
+/// to load. Thread-local seat state is not inherited by those workers.
+static RESOURCE_LOAD_SEAT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
 /// Whether resource loads from now on read the resource packs' LabPBR maps beside their block
 /// textures. Native material stages and terrain shader packs read them; without a pack they cost
 /// neither loading time nor video memory.
@@ -409,8 +413,24 @@ pub fn set_labpbr_maps(on: bool) {
 }
 /// Whether resource loads read the LabPBR maps (`set_labpbr_maps`).
 pub fn labpbr_maps() -> bool {
+    labpbr_maps_for(horizon_hooks::seat())
+}
+/// Sets the seat used by a resource-load worker. Only one pack reload is staged at a time.
+pub fn set_resource_load_seat(seat: Option<usize>) {
+    RESOURCE_LOAD_SEAT.store(seat.unwrap_or(usize::MAX), std::sync::atomic::Ordering::Relaxed);
+}
+/// Whether the current resource load should read this seat's LabPBR maps.
+pub fn labpbr_maps_for_resource_load() -> bool {
+    let seat = RESOURCE_LOAD_SEAT.load(std::sync::atomic::Ordering::Relaxed);
+    labpbr_maps_for(if seat == usize::MAX {
+        horizon_hooks::seat()
+    } else {
+        seat
+    })
+}
+fn labpbr_maps_for(seat: usize) -> bool {
     let bit = 1u32
-        .checked_shl(horizon_hooks::seat() as u32)
+        .checked_shl(seat as u32)
         .unwrap_or(0);
     LABPBR_MAPS.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
 }

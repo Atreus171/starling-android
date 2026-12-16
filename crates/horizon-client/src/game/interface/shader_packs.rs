@@ -222,7 +222,7 @@ pub(super) fn picks_material_pack(settings: &horizon_client::settings::Settings)
         && pack_material_maps(
             &path,
             picked.starts_with("horizon:"),
-            horizon_client::sprites::labpbr_maps(),
+        horizon_client::sprites::labpbr_maps_for_resource_load(),
         )
 }
 

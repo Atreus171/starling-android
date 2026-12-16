@@ -856,9 +856,19 @@ impl PackReload {
     ) -> std::io::Result<Self> {
         let progress = super::Progress::with(&RELOAD_LINES);
         let worker = progress.clone();
+        // Split-screen resource state is indexed by the game seat. The reload worker starts with
+        // the platform default seat (P1), so propagate the seat that requested this reload before
+        // staging any sprites or atlases.
+        let seat = horizon_hooks::seat();
         let handle = horizon_guest_stack::builder()
             .name("pack-reload".into())
-            .spawn(move || stage(&worker))?;
+            .spawn(move || {
+                horizon_hooks::engine::set_seat(seat);
+                horizon_client::sprites::set_resource_load_seat(Some(seat));
+                let result = stage(&worker);
+                horizon_client::sprites::set_resource_load_seat(None);
+                result
+            })?;
         Ok(Self {
             progress,
             kind,
