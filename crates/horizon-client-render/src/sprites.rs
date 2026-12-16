@@ -402,9 +402,7 @@ static RESOURCE_LOAD_SEAT: std::sync::atomic::AtomicUsize =
 /// textures. Native material stages and terrain shader packs read them; without a pack they cost
 /// neither loading time nor video memory.
 pub fn set_labpbr_maps(on: bool) {
-    let bit = 1u32
-        .checked_shl(horizon_hooks::seat() as u32)
-        .unwrap_or(0);
+    let bit = 1u32.checked_shl(horizon_hooks::seat() as u32).unwrap_or(0);
     if on {
         LABPBR_MAPS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
     } else {
@@ -417,7 +415,10 @@ pub fn labpbr_maps() -> bool {
 }
 /// Sets the seat used by a resource-load worker. Only one pack reload is staged at a time.
 pub fn set_resource_load_seat(seat: Option<usize>) {
-    RESOURCE_LOAD_SEAT.store(seat.unwrap_or(usize::MAX), std::sync::atomic::Ordering::Relaxed);
+    RESOURCE_LOAD_SEAT.store(
+        seat.unwrap_or(usize::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 /// Whether the current resource load should read this seat's LabPBR maps.
 pub fn labpbr_maps_for_resource_load() -> bool {
@@ -429,9 +430,7 @@ pub fn labpbr_maps_for_resource_load() -> bool {
     })
 }
 fn labpbr_maps_for(seat: usize) -> bool {
-    let bit = 1u32
-        .checked_shl(seat as u32)
-        .unwrap_or(0);
+    let bit = 1u32.checked_shl(seat as u32).unwrap_or(0);
     LABPBR_MAPS.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
 }
 /// The LabPBR maps' budget in bytes from the `pbrBudgetMiB` setting (0 follows the block
