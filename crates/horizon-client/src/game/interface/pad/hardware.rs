@@ -996,7 +996,9 @@ impl PadRouter {
                 }
                 gilrs::EventType::Connected => {
                     log::info!("Controller connected: {}", describe(&gilrs.gamepad(id)));
-                    self.xbox.iter().for_each(|(_, link)| link.scan());
+                    self.xbox
+                        .iter()
+                        .for_each(|(_, _, link, ..)| link.scan());
                     events.push(PadEvent::Back(id));
                 }
                 _ => {}

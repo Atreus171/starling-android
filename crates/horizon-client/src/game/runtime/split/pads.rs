@@ -8,63 +8,9 @@ use crate::game::pad::{PadEvent, PadId};
 use horizon_client::controller_notice::{Notice, NoticeId, Priority};
 use horizon_client::{
     controller_ui::Device,
-    gamepad::{Button, GlyphStyle, MenuJob, PadSettings, PadState, Seen},
+    gamepad::{GlyphStyle, MenuJob, PadSettings, PadState, Seen},
     pad_glyph::Glyphs,
 };
-
-/// How long a controller's offer to join stays up.
-const OFFER: Duration = Duration::from_secs(10);
-
-/// P1's controller, and one P1 gave away (Give Up Pad) while it's offered to join: until the
-/// other player is in the world, cancelling, declining or the offer running out gives that same
-/// pad back, never another player's.
-pub(super) struct P1Pad<Id> {
-    pub(super) owner: Option<Id>,
-    released: Option<Id>,
-}
-impl<Id> Default for P1Pad<Id> {
-    fn default() -> Self {
-        Self {
-            owner: None,
-            released: None,
-        }
-    }
-}
-impl<Id: Copy + Eq> P1Pad<Id> {
-    pub(super) fn claim(&mut self, id: Id) {
-        self.owner = Some(id);
-        if self.released == Some(id) {
-            self.released = None;
-        }
-    }
-    fn release(&mut self) -> Option<Id> {
-        let id = self.owner.take()?;
-        self.released = Some(id);
-        Some(id)
-    }
-    fn cancel(&mut self, id: Id) -> bool {
-        if self.released != Some(id) {
-            return false;
-        }
-        self.released = None;
-        if self.owner.is_some() {
-            return false;
-        }
-        self.owner = Some(id);
-        true
-    }
-    pub(super) fn joined(&mut self, id: Id) {
-        if self.released == Some(id) {
-            self.released = None;
-        }
-    }
-    fn gone(&mut self, id: Id) {
-        if self.owner == Some(id) {
-            self.owner = None;
-        }
-        self.joined(id);
-    }
-}
 
 /// The glyphs one routed player's view uses. With no controller, keep the last family so a
 /// disconnected-controller question still names the buttons that player was using.
@@ -88,61 +34,6 @@ fn follow_routed_controller(
     game.pad.style = style;
     game.pad.device = device;
     game.ui.options.pad_glyphs = glyphs;
-}
-
-/// A player whose controller disconnected, waiting for one: its seat (1 = P1), and the
-/// controller's id and kind (`PadRouter::uuid`) to know it back.
-pub(super) struct Lost<Id> {
-    pub(super) seat: usize,
-    pub(super) id: Id,
-    pub(super) uuid: [u8; 16],
-}
-
-/// What a button on a controller no player has does while players wait for one.
-#[derive(Debug, PartialEq)]
-pub(super) enum Claim {
-    /// It goes to `lost[k]`.
-    Give(usize),
-    /// `lost[k]` leaves instead.
-    Leave(usize),
-    /// Nothing: the others wait (no offer to join meanwhile).
-    Wait,
-    /// Nobody but P1 waits, and P1 has the keyboard: as if nobody did.
-    Pass,
-}
-
-/// The same kind of controller back takes back its player with any button; another takes over
-/// the player waiting longest with A, or lets it leave with B. P1 is only given its own back
-/// (another joins as P1 through the offer to join).
-///
-/// `uuid` names the model, not the device (gilrs' SDL-style GUID), so it stands for "the same
-/// controller" only where a reconnect gets a new id (`model_match`: macOS; elsewhere the id
-/// survives and `PadEvent::Back` takes it), and only when one waiting player has that model:
-/// otherwise another DualSense would silently take a DualSense player's seat. On Linux gilrs
-/// itself reuses a disconnected pad's slot for a new one of the same model, so there a
-/// `PadEvent::Back` can be that other controller: gilrs can't tell the two apart.
-pub(super) fn claim<Id>(
-    lost: &[Lost<Id>],
-    uuid: [u8; 16],
-    button: Button,
-    model_match: bool,
-) -> Claim {
-    let same_model = || lost.iter().filter(|l| l.uuid == uuid).count() == 1;
-    if model_match
-        && uuid != [0; 16]
-        && same_model()
-        && let Some(k) = lost.iter().position(|l| l.uuid == uuid)
-    {
-        return Claim::Give(k);
-    }
-    let Some(k) = lost.iter().position(|l| l.seat != 1) else {
-        return Claim::Pass;
-    };
-    match button {
-        Button::South => Claim::Give(k),
-        Button::East => Claim::Leave(k),
-        _ => Claim::Wait,
-    }
 }
 
 /// The `turn` index of the guest found at `seat`, if any: `turn(i)` selects guest `i - 1`.
