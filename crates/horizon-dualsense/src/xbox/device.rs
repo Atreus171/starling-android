@@ -329,7 +329,7 @@ impl Xbox {
                     device.write(&usb(motors))?;
                 }
                 (Frame::Gip, Transport::Bluetooth) => {
-                    device.write(&bluetooth(motors))?;
+                    write_xbox_bluetooth(device, &bluetooth(motors))?;
                 }
                 // The trigger levels are dropped: a DualShock 4 has no trigger motors. Over
                 // Bluetooth the report takes the interrupt pipe first: see `write_bluetooth`.
@@ -373,6 +373,16 @@ impl Xbox {
             Backend::Wgi(pad) => pad.write(motors)?,
         };
         Ok(())
+    }
+}
+
+/// Windows hidapi may report an overlapped Bluetooth write as `ERROR_IO_PENDING` after the
+/// driver accepted the report. That is success for the Xbox GIP path, not a disconnected pad.
+fn write_xbox_bluetooth(device: &HidDevice, report: &[u8]) -> std::result::Result<(), HidError> {
+    match device.write(report) {
+        Ok(_) => Ok(()),
+        Err(error) if io_pending(&error) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -434,7 +444,6 @@ fn send_bluetooth<E: std::fmt::Display>(
 ///
 /// hidapi 2.6 exposes the Windows error as text rather than preserving its numeric code in
 /// `HidError`, so keep this narrow to the documented `ERROR_IO_PENDING` value.
-#[cfg(any(windows, test))]
 fn io_pending(error: &impl std::fmt::Display) -> bool {
     let error = error.to_string().to_ascii_lowercase();
     error.contains("0x000003e5") || error.contains("error_io_pending")
