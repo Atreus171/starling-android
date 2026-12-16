@@ -9523,19 +9523,38 @@ impl Game<'_> {
             && let Some(renderer) = &mut self.renderer
             && renderer.shader_pack_loading()
         {
-            // The pack was started from the level-loading screen but the server may finish
-            // first. Keep showing a loading frame instead of presenting the world without its
-            // shader for one or more redraws. The title and disconnect screens never show it:
-            // their own frames leave the pack's build alone, so the overlay would never lift.
+            // At the first world frame, keep the normal world-loading screen up while the pack
+            // builds. Do not expose the native startup overlay here: its red/error styling makes
+            // a normal shader compile look like a failed world load. Later shader reloads keep
+            // their existing behavior and are not treated as initial world startup.
             self.shader_overlay_frame = true;
-            Self::draw_native_loading_overlay(
-                &mut hud,
-                &self.gui.atlas,
-                "",
-                0.0,
-                true,
-                mod_api::LoadingOverlayPhase::Startup,
-            );
+            if self.world_frames == 0 {
+                let (w, h) = (hud.width, hud.height);
+                horizon_client::ui::menu_background(
+                    &mut hud,
+                    &self.gui.atlas,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    false,
+                );
+                horizon_client::level_loading::draw(
+                    &mut hud,
+                    &self.gui.atlas,
+                    None,
+                    None,
+                );
+            } else {
+                Self::draw_native_loading_overlay(
+                    &mut hud,
+                    &self.gui.atlas,
+                    "",
+                    0.0,
+                    true,
+                    mod_api::LoadingOverlayPhase::Startup,
+                );
+            }
             pr.lap("pr_loading");
             drop(prepare);
             return renderer.render(&loading_frame(&hud));
