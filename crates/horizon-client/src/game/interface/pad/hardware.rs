@@ -777,10 +777,22 @@ impl PadRouter {
 
     /// Hand a routed Xbox-class player's pad the lightbar colour its game worked out this frame.
     /// A DualSense has no routed lightbar output path yet.
-    pub(in crate::game) fn play_light(&mut self, pads: &mut Pads, id: Option<PadId>) {
+    pub(in crate::game) fn play_light(
+        &mut self,
+        pads: &mut Pads,
+        id: Option<PadId>,
+        impulse: bool,
+    ) {
         let Some(lightbar) = pads.devices.routed_light.take() else {
             return;
         };
+        // On Windows with Impulse Triggers disabled, play_rumbles uses Gilrs for the grips.
+        // Updating the separate Xbox link here would force a report containing STOP and cut that
+        // rumble off. Keep the colour queued for an output-owning turn instead.
+        if !impulse && cfg!(windows) {
+            pads.devices.routed_light = Some(lightbar);
+            return;
+        }
         let Some(id) = id else {
             return;
         };
