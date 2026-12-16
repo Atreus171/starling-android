@@ -684,6 +684,12 @@ struct Writer {
     next_scan: Instant,
 }
 
+/// Keep a rapid sequence of block-break pulses continuous. Without this small grace period the
+/// writer emits a STOP report between two nearby pulses, which makes Bluetooth trigger motors
+/// feel like they alternate between weak and strong.
+#[cfg(not(target_os = "ios"))]
+const RUMBLE_GAP: Duration = Duration::from_millis(30);
+
 /// What the writer needs from an open pad. It is a trait so the state machine can be tested
 /// without hardware.
 #[cfg(not(target_os = "ios"))]
@@ -813,6 +819,12 @@ impl Writer {
             Some(end) if end > now => return,
             Some(_) => {
                 self.rumble.pop();
+                if self.rumble.is_empty() {
+                    // Give a newly arriving pulse a chance to replace this one before sending a
+                    // stop report. The next wake still sends STOP when the gap expires.
+                    self.step_end = Some(now + RUMBLE_GAP);
+                    return;
+                }
             }
             None => {}
         }
