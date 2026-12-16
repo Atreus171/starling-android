@@ -1758,7 +1758,7 @@ impl Rumble {
         match self {
             Rumble::Hurt(amount) if amount > 0.0 => Some(Pulse {
                 // A hit is felt everywhere the pad can buzz: both handles and both trigger
-                // motors together. The handles lead, so the trigger motors can't mask them.
+                // motors together. The Xbox output keeps these channels in one report.
                 strong: 1.0,
                 weak: 1.0,
                 triggers: [0.65, 0.65],

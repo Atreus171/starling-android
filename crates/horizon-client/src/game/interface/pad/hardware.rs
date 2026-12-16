@@ -348,9 +348,9 @@ fn play_pulse(
 }
 
 /// The steps an Xbox One pad's own output plays, with the triggers zeroed when the player turned
-/// Impulse Triggers off. A broken block starts its handles 150 ms before adding the triggers; a
-/// hit gives its weaker-feeling grips 220 ms. On a wired pad, starting all four together made the
-/// immediate trigger motors mask the slower grips. The handles stay on when the triggers enter.
+/// Impulse Triggers off. Keep all four motors in the same report for block/hurt pulses: staging the
+/// handles first made repeated block breaks feel like a weak/strong oscillation, and could replace
+/// a trigger report with a grip-only report while the previous pulse was still ending.
 /// The player's two strengths scale the handles and the triggers apart.
 fn xbox_steps(
     rumble: Rumble,
@@ -374,21 +374,8 @@ fn xbox_steps(
             p.strong = p.strong.max(handles);
             p.weak = p.weak.max(handles);
         }
-        let lead = p.millis.min(if matches!(rumble, Rumble::Hurt(_)) {
-            220
-        } else {
-            150
-        });
-        let handles = xbox::Motors::levels(p.strong, p.weak, [0.0; 2]);
         let all = xbox::Motors::levels(p.strong, p.weak, triggers(p));
-        let mut steps = vec![(handles, Duration::from_millis(u64::from(lead)))];
-        if p.millis > lead {
-            steps.push((
-                all,
-                Duration::from_millis(u64::from(p.millis - lead)),
-            ));
-        }
-        return steps;
+        return vec![(all, Duration::from_millis(u64::from(p.millis)))];
     }
     rumble
         .shape()
@@ -1266,10 +1253,19 @@ impl Game<'_> {
         }
         if let Some(output) = self.pad_output() {
             describe("DualSense report");
+            // A DualShock 4's grip motors are noticeably stronger than the Xbox-shaped pulse
+            // used by the game. Keep its lightbar and routing unchanged, but soften its rumble.
+            let rumble_scale = if self.pad.devices.dualshock { 0.65 } else { 1.0 };
             let steps = rumble.shape().into_iter().map(|step| {
                 let step = step.scaled(vibration, impulse);
                 let length = Duration::from_millis(u64::from(step.millis));
-                ([level(step.strong), level(step.weak)], length)
+                (
+                    [
+                        level(step.strong * rumble_scale),
+                        level(step.weak * rumble_scale),
+                    ],
+                    length,
+                )
             });
             output.rumble(steps.collect());
             return;
@@ -1455,10 +1451,9 @@ mod direct_output_tests {
     #[test]
     fn the_trigger_motors_follow_the_pulse_unless_turned_off() {
         let on = xbox_steps(Rumble::BlockBroken, true, 1.0, 1.0);
-        assert_eq!([on[0].0.left_trigger, on[0].0.right_trigger], [0, 0]);
+        assert_eq!(on.len(), 1);
+        assert_eq!([on[0].0.left_trigger, on[0].0.right_trigger], [115, 115]);
         assert_eq!([on[0].0.strong, on[0].0.weak], [179, 166]);
-        assert_eq!([on[1].0.left_trigger, on[1].0.right_trigger], [115, 115]);
-        assert_eq!([on[1].0.strong, on[1].0.weak], [179, 166]);
         let off = xbox_steps(Rumble::BlockBroken, false, 1.0, 1.0);
         assert!(off.iter().all(|(motors, _)| {
             [motors.left_trigger, motors.right_trigger] == [0, 0]
@@ -1472,7 +1467,7 @@ mod direct_output_tests {
         // Half the handles, a quarter of the triggers, each squared (Pulse::scaled).
         let half = xbox_steps(Rumble::BlockBroken, true, 0.5, 0.25);
         assert_eq!([half[0].0.strong, half[0].0.weak], [45, 41]);
-        assert_eq!([half[1].0.left_trigger, half[1].0.right_trigger], [7, 7]);
+        assert_eq!([half[0].0.left_trigger, half[0].0.right_trigger], [7, 7]);
         // The pulse's length is its own, whatever the strengths.
         assert_eq!(
             half.iter().map(|step| step.1).sum::<Duration>(),
@@ -1486,13 +1481,11 @@ mod direct_output_tests {
     #[test]
     fn a_hit_drives_all_four_motors_hard() {
         let steps = xbox_steps(Rumble::Hurt(4.0), true, 1.0, 1.0);
-        assert_eq!(steps.len(), 2);
-        assert_eq!(steps[0].1, Duration::from_millis(220));
-        assert_eq!(steps[1].1, Duration::from_millis(210));
-        assert_eq!([steps[0].0.left_trigger, steps[0].0.right_trigger], [0, 0]);
-        assert_eq!([steps[1].0.strong, steps[1].0.weak], [255, 255]);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].1, Duration::from_millis(430));
+        assert_eq!([steps[0].0.strong, steps[0].0.weak], [255, 255]);
         assert_eq!(
-            [steps[1].0.left_trigger, steps[1].0.right_trigger],
+            [steps[0].0.left_trigger, steps[0].0.right_trigger],
             [166, 166]
         );
     }
