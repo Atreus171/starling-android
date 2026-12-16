@@ -9528,7 +9528,9 @@ impl Game<'_> {
             // a normal shader compile look like a failed world load. Later shader reloads keep
             // their existing behavior and are not treated as initial world startup.
             self.shader_overlay_frame = true;
-            if self.world_frames == 0 {
+            // The first unshaded handoff frame can be counted before shader setup starts.
+            // Keep the world-loading screen for that frame as well.
+            if self.world_frames <= 1 {
                 let (w, h) = (hud.width, hud.height);
                 horizon_client::ui::menu_background(
                     &mut hud,

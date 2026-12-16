@@ -525,10 +525,12 @@ impl Pads {
             self.devices.dualsense = gilrs.gamepads().any(|(_, pad)| is_dualsense(&pad));
             self.devices.xbox = gilrs.gamepads().any(|(_, pad)| is_xbox_pad(&pad));
             self.devices.dualshock = gilrs.gamepads().any(|(_, pad)| is_dualshock(&pad));
-            // `Target::ANY` finds only Xbox One pads, so a lone DualShock 4 is named outright.
+            // Before the first input, prefer a DualShock 4 target for its lightbar. This lets
+            // its initial health colour be sent without making the player break a block first.
+            // Once a pad is touched, the active pad below replaces this target.
             self.devices.xbox_target = gilrs
                 .gamepads()
-                .find(|(_, pad)| !self.devices.xbox && is_dualshock(pad))
+                .find(|(_, pad)| is_dualshock(pad))
                 .and_then(|(id, _)| xbox_target(gilrs, id))
                 .unwrap_or(xbox::Target::ANY);
             self.device = gilrs.gamepads().next().map(|(_, pad)| device_of(&pad));
@@ -1015,7 +1017,11 @@ impl Game<'_> {
             self.pad.devices.output = Some(horizon_dualsense::Link::start());
         }
         if self.pad.devices.xbox
-            && self.pad.in_use
+            && (self.pad.in_use
+                || (self.pad.devices.dualshock
+                    && self.title.is_none()
+                    && self.player.is_some()
+                    && self.pad_has_window()))
             && self.pad_has_window()
             && self.pad.devices.xbox_output.is_none()
         {
