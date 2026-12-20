@@ -292,7 +292,7 @@
   "Use Automatic Setup": "Usar configuração automática",
   "Vanilla's own preset: sets only vanilla's options, as Minecraft does.": "Predefinição da própria vanilla: define apenas as opções da vanilla, como o Minecraft faz.",
   "Vendor and product": "Fornecedor e produto",
-  "Vulkan": "Vulcano",
+  "Vulkan": "Vulkan",
   "Vulkan, then DirectX 12 (Windows) or OpenGL (Linux) where it fails. Next start.": "Vulkan, depois DirectX 12 (Windows) ou OpenGL (Linux) onde falha. Próximo começo.",
   "Waits for the display's refresh: no tearing, a little latency.": "Aguarda a atualização da tela: sem rasgos, um pouco de latência.",
   "Water and glass in one buffer: fewer draw calls, a bit more VRAM. Next start.": "Água e vidro em um buffer: menos chamadas de desenho, um pouco mais de VRAM. Próximo começo.",
