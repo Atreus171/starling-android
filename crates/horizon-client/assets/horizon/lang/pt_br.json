@@ -1247,7 +1247,7 @@
   "horizon.attribute.modifier.disabled": "%s: Desativado",
   "horizon.attribute.modifier.enabled": "%s: Ativado",
   "horizon.attribute.modifier.invalid": "%s: não válido",
-  "Graphics Benchmark": "Referência gráfica",
+  "Graphics Benchmark": "Benchmark gráfico",
   "Find which graphics settings run best on this computer. Results stay on this computer.": "Descubra quais configurações gráficas funcionam melhor neste computador. Os resultados ficam neste computador.",
   "Benchmark status": "Status de referência",
   "Find my best settings": "Encontre minhas melhores configurações",
