@@ -930,7 +930,9 @@ impl PadRouter {
         // With impulse motors disabled, use gilrs' native force-feedback path for the grips.
         // Sending a four-channel Windows state with two channels zero produced much weaker
         // handles across several Xbox pads than their normal grip-only driver path.
-        if !impulse && cfg!(windows) {
+        // A DualShock 4 has no trigger motors, and its lightbar holds the link open: two
+        // backends on one pad would cut each other off.
+        if !impulse && cfg!(windows) && !self.is_dualshock(id) {
             if let Some(gilrs) = self.gilrs.as_mut() {
                 self.rumbles
                     .extend(pulses.into_iter().filter_map(|p| play_pulse(gilrs, id, p)));
@@ -979,13 +981,24 @@ impl PadRouter {
         // intermittent. gilrs is used only by the no-link branch above.
     }
 
-    /// Hand a routed Xbox-class player's pad the lightbar colour its game worked out this frame.
+    /// Whether the router's writer drives pad `id` as a DualShock 4, the one pad whose lightbar
+    /// it sets.
+    fn is_dualshock(&self, id: PadId) -> bool {
+        self.gilrs
+            .as_ref()
+            .and_then(|g| xbox_pad_target(g, id))
+            .is_some_and(|t| horizon_dualsense::dualshock::is_dualshock(t.vendor, t.product))
+    }
+
+    /// Hand a routed DualShock 4 player's pad the lightbar colour its game worked out this frame.
     /// A DualSense has no routed lightbar output path yet.
     pub(in crate::game) fn play_light(&mut self, pads: &mut Pads, id: Option<PadId>) {
         let Some(lightbar) = pads.devices.routed_light.take() else {
             return;
         };
-        let Some(id) = id else {
+        // An Xbox pad has no lightbar: opening its link for one would write STOP over a
+        // vibration gilrs is playing.
+        let Some(id) = id.filter(|&id| self.is_dualshock(id)) else {
             return;
         };
         let Some(index) = self.link(id) else {
