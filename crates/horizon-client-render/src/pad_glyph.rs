@@ -5,7 +5,7 @@
 //! [`GlyphProvider`]. [`Glyph::physical`] instead documents a physical button, independent of
 //! the roles assigned to it.
 use crate::gamepad::{Button, GlyphOf, GlyphStyle, MenuJob, PadSettings};
-use crate::hud::{HudAtlas, HudBatch, rgba};
+use crate::hud::{rgba, HudAtlas, HudBatch};
 use crate::pad_cursor;
 
 /// Prepare fixed-size copies of static controller images for GUI scale 1.
@@ -134,6 +134,28 @@ static ART: &[Art] = art![
     Nintendo DPadDown "nx_down",
     Nintendo DPadLeft "nx_left",
     Nintendo DPadRight "nx_right",
+    Steam South "st_a",
+    Steam East "st_b",
+    Steam West "st_x",
+    Steam North "st_y",
+    Steam LeftBumper "st_l1",
+    Steam RightBumper "st_r1",
+    Steam LeftTrigger "st_l2",
+    Steam RightTrigger "st_r2",
+    Steam Select "st_view",
+    Steam Start "st_menu",
+    Steam LeftStick "st_l3",
+    Steam RightStick "st_r3",
+    Steam DPadUp "st_up",
+    Steam DPadDown "st_down",
+    Steam DPadLeft "st_left",
+    Steam DPadRight "st_right",
+    Steam L4 "st_l4",
+    Steam L5 "st_l5",
+    Steam R4 "st_r4",
+    Steam R5 "st_r5",
+    Steam Steam "st_home",
+    Steam QuickAccess "st_quick_access",
 ];
 
 /// Which glyph shows an action, and where its picture comes from: the provider the engine's
@@ -376,6 +398,30 @@ fn printed(button: Button, style: GlyphStyle) -> &'static str {
             "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "View", "Menu", "LS", "RS", "↑", "↓", "←",
             "→",
         ][i],
+        GlyphStyle::Steam => [
+            "A",
+            "B",
+            "X",
+            "Y",
+            "L1",
+            "R1",
+            "L2",
+            "R2",
+            "View",
+            "Menu",
+            "LS",
+            "RS",
+            "↑",
+            "↓",
+            "←",
+            "→",
+            "L4",
+            "L5",
+            "R4",
+            "R5",
+            "Steam",
+            "Quick Access",
+        ][i],
     }
 }
 /// The translation key of a button printed with a word, not a letter or a symbol.
@@ -406,7 +452,7 @@ fn colour(button: Button, style: GlyphStyle) -> [u8; 3] {
             [92, 205, 170],
         ][face],
         GlyphStyle::Nintendo => [255, 255, 255],
-        GlyphStyle::Xbox | GlyphStyle::Auto => [
+        GlyphStyle::Xbox | GlyphStyle::Auto | GlyphStyle::Steam => [
             [110, 200, 90],
             [235, 90, 80],
             [80, 150, 240],
@@ -582,11 +628,9 @@ mod tests {
         ];
         let (_, names) = super::scale_one_images(&images, &[animated.to_owned()]);
         assert!(!names.contains_key(&existing));
-        assert!(
-            names
-                .iter()
-                .any(|(copy, base)| copy != &existing && base == name)
-        );
+        assert!(names
+            .iter()
+            .any(|(copy, base)| copy != &existing && base == name));
         assert!(!names.values().any(|base| base == animated));
         assert!(!names.values().any(|base| base == cursor));
     }

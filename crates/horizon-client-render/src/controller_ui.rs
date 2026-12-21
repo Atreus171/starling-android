@@ -119,6 +119,7 @@ fn choice_description(opt: Opt, pad: &PadSettings) -> Option<&'static str> {
             GlyphStyle::Xbox => "Always shows Xbox buttons.",
             GlyphStyle::PlayStation => "Always shows PlayStation buttons.",
             GlyphStyle::Nintendo => "Always shows Nintendo buttons.",
+            GlyphStyle::Steam => "Always shows Steam buttons.",
         },
         Opt::PadNintendoButtons => {
             if pad.nintendo_letters {
@@ -418,6 +419,7 @@ fn glyphs_name(style: GlyphStyle) -> String {
         GlyphStyle::Xbox => "horizon.options.glyphs.xbox",
         GlyphStyle::PlayStation => "horizon.options.glyphs.playstation",
         GlyphStyle::Nintendo => "horizon.options.glyphs.nintendo",
+        GlyphStyle::Steam => "horizon.options.glyphs.steam",
     })
 }
 
@@ -1043,7 +1045,7 @@ mod tests {
 
     #[test]
     fn the_radial_reset_restores_the_current_sticks_valid_default() {
-        use gamepad::{RADIAL, RadialMode, RadialStick};
+        use gamepad::{RadialMode, RadialStick, RADIAL};
         for stick in RadialStick::ALL {
             let mut s = Settings::default();
             s.controller.set_radial_stick(stick);
@@ -1085,11 +1087,9 @@ mod tests {
         let mut device = ui(Page::Device);
         let before = s.controller.clone();
         let at = device.point_at(&s, SIZE, Item::Info(Info::Device));
-        assert!(
-            device
-                .click(&mut s, at, SIZE, false, false, false)
-                .is_empty()
-        );
+        assert!(device
+            .click(&mut s, at, SIZE, false, false, false)
+            .is_empty());
         assert_eq!(s.controller, before);
         let mut general = ui(Page::General);
         general.set_focus(Some(Target::Row(Item::Option(Opt::PadMoveDeadzone))));

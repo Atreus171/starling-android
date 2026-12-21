@@ -96,11 +96,19 @@ impl Game<'_> {
             GlyphStyle::Auto | GlyphStyle::Xbox => ControllerGlyphFamily::Xbox,
             GlyphStyle::PlayStation => ControllerGlyphFamily::PlayStation,
             GlyphStyle::Nintendo => ControllerGlyphFamily::Nintendo,
+            GlyphStyle::Steam => ControllerGlyphFamily::Xbox,
+        };
+        let Some(button) = api_button(button) else {
+            return mod_api::__private::game::input_glyph(
+                glyph.label().into(),
+                [pad_glyph::width(&self.gui.atlas, glyph), pad_glyph::HEIGHT],
+                None,
+            );
         };
         mod_api::__private::game::input_glyph(
             glyph.label().into(),
             [pad_glyph::width(&self.gui.atlas, glyph), pad_glyph::HEIGHT],
-            Some((family, api_button(button))),
+            Some((family, button)),
         )
     }
 
@@ -144,9 +152,10 @@ impl Game<'_> {
 // are not engine button numbers.
 macro_rules! controller_buttons {
     ($($button:ident),+ $(,)?) => {
-        fn api_button(button: Button) -> ControllerButton {
+        fn api_button(button: Button) -> Option<ControllerButton> {
             match button {
-                $(Button::$button => ControllerButton::$button,)+
+                $(Button::$button => Some(ControllerButton::$button),)+
+                _ => None,
             }
         }
 

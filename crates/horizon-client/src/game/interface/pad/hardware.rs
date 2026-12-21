@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 mod face_buttons;
 mod hid_layout;
 mod sdl_row;
+mod steam_sdl;
 mod trigger_effects;
 mod triggers;
 
@@ -238,6 +239,10 @@ fn gilrs_button(button: Button) -> gilrs::Button {
         Button::DPadDown => G::DPadDown,
         Button::DPadLeft => G::DPadLeft,
         Button::DPadRight => G::DPadRight,
+        // SDL3 reads these physical Steam buttons; gilrs has no portable names
+        // for them and therefore never receives them through this conversion.
+        Button::L4 | Button::L5 | Button::R4 | Button::R5
+        | Button::Steam | Button::QuickAccess => G::Unknown,
     }
 }
 
@@ -437,6 +442,7 @@ impl Pads {
         self.devices.opened = Some(Instant::now());
         // The platform's fallback backend, resolved once when the reader opens.
         self.devices.fallback = gamepad::fallback::backend();
+        steam_sdl::open();
         if let Some(gilrs) = &self.devices.gilrs {
             self.devices
                 .known
@@ -647,6 +653,11 @@ impl Pads {
             .active
             .and_then(|id| xbox_target(gilrs, id))
             .unwrap_or(xbox::Target::ANY);
+        if pad.vendor_id() == Some(0x28de)
+            && let Some((state, _)) = steam_sdl::state_for(pad.vendor_id(), pad.product_id())
+        {
+            return state;
+        }
         state_of(&pad)
     }
 }
@@ -749,7 +760,12 @@ fn state_of(pad: &gilrs::Gamepad) -> PadState {
     for button in Button::ALL {
         if !matches!(button, Button::LeftTrigger | Button::RightTrigger) {
             let named = face_buttons::named(gilrs_button(button), crossed);
-            state.set(button, pad.is_pressed(named));
+            // Steam-only buttons are read by the SDL/HIDAPI backend below. gilrs has no
+            // portable names for them and maps them to `Unknown`; its `is_pressed` API
+            // deliberately panics when given that sentinel.
+            if named != gilrs::Button::Unknown {
+                state.set(button, pad.is_pressed(named));
+            }
         }
     }
     [state.left, state.right] = sticks_of(pad);
