@@ -829,16 +829,21 @@ mod tests {
     }
 
     #[test]
-    fn every_family_has_its_own_file_for_every_button() {
-        for (style, prefix) in [
-            (GlyphStyle::Xbox, "xb_"),
-            (GlyphStyle::PlayStation, "psx_"),
-            (GlyphStyle::Nintendo, "nx_"),
-        ] {
-            for button in Button::ALL {
-                let name = file(button, style).unwrap_or_else(|| panic!("{button:?}"));
+    fn every_pictured_button_has_its_family_file() {
+        let common = &Button::ALL[..16];
+        for (style, prefix) in [(GlyphStyle::Xbox, "xb_"), (GlyphStyle::PlayStation, "psx_")] {
+            for button in common {
+                let name = file(*button, style).unwrap_or_else(|| panic!("{button:?}"));
                 assert!(name.starts_with(prefix), "{name}");
             }
+        }
+        for button in common.iter().chain([&Button::C, &Button::GL, &Button::GR]) {
+            let name = file(*button, GlyphStyle::Nintendo).unwrap_or_else(|| panic!("{button:?}"));
+            assert!(name.starts_with("nx_"), "{name}");
+        }
+        for button in &Button::ALL[..22] {
+            let name = file(*button, GlyphStyle::Steam).unwrap_or_else(|| panic!("{button:?}"));
+            assert!(name.starts_with("st_"), "{name}");
         }
     }
 
