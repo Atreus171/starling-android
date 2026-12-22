@@ -13,6 +13,10 @@ struct SteamSdl {
     pad: Option<Gamepad>,
 }
 
+pub(super) fn is_switch_2(vendor: Option<u16>, product: Option<u16>) -> bool {
+    vendor == Some(0x057e) && product == Some(0x2069)
+}
+
 impl SteamSdl {
     fn open() -> Option<Self> {
         let sdl = sdl3::init().ok()?;
@@ -38,8 +42,7 @@ impl SteamSdl {
             .flatten()
             .filter_map(|id| self.gamepad.open(id).ok())
             .find(|pad| {
-                pad.vendor_id() == Some(0x28de)
-                    || (pad.vendor_id() == Some(0x057e) && pad.product_id() == Some(0x2069))
+                pad.vendor_id() == Some(0x28de) || is_switch_2(pad.vendor_id(), pad.product_id())
             });
     }
 
@@ -78,7 +81,7 @@ impl SteamSdl {
         button(SdlButton::RightPaddle2, Button::R5);
         button(SdlButton::Guide, Button::Steam);
         button(SdlButton::Misc1, Button::QuickAccess);
-        if pad.vendor_id() == Some(0x057e) && pad.product_id() == Some(0x2069) {
+        if is_switch_2(pad.vendor_id(), pad.product_id()) {
             button(SdlButton::Misc2, Button::C);
             button(SdlButton::LeftPaddle1, Button::GL);
             button(SdlButton::RightPaddle1, Button::GR);
@@ -131,4 +134,16 @@ fn normal(value: i16) -> f32 {
 
 fn trigger(value: i16) -> f32 {
     (f32::from(value) / 32767.0).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_switch_2;
+
+    #[test]
+    fn recognizes_only_the_switch_2_pro_controller() {
+        assert!(is_switch_2(Some(0x057e), Some(0x2069)));
+        assert!(!is_switch_2(Some(0x057e), Some(0x2009)));
+        assert!(!is_switch_2(Some(0x28de), Some(0x1205)));
+    }
 }

@@ -670,7 +670,8 @@ impl Pads {
             .active
             .and_then(|id| xbox_target(gilrs, id))
             .unwrap_or(xbox::Target::ANY);
-        if pad.vendor_id() == Some(0x28de)
+        if (pad.vendor_id() == Some(0x28de)
+            || steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id()))
             && let Some((state, _)) = steam_sdl::state_for(pad.vendor_id(), pad.product_id())
         {
             return state;
