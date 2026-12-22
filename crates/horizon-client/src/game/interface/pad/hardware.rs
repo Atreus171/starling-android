@@ -243,7 +243,7 @@ fn gilrs_button(button: Button) -> gilrs::Button {
         // SDL3 reads these physical Steam buttons; gilrs has no portable names
         // for them and therefore never receives them through this conversion.
         Button::L4 | Button::L5 | Button::R4 | Button::R5
-        | Button::Steam | Button::QuickAccess => G::Unknown,
+        | Button::Steam | Button::QuickAccess | Button::C | Button::GL | Button::GR => G::Unknown,
     }
 }
 

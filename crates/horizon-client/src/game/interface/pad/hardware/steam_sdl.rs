@@ -37,7 +37,10 @@ impl SteamSdl {
             .into_iter()
             .flatten()
             .filter_map(|id| self.gamepad.open(id).ok())
-            .find(|pad| pad.vendor_id() == Some(0x28de));
+            .find(|pad| {
+                pad.vendor_id() == Some(0x28de)
+                    || (pad.vendor_id() == Some(0x057e) && pad.product_id() == Some(0x2069))
+            });
     }
 
     /// Reads the Steam pad matching the gilrs device, returning its complete
@@ -75,6 +78,11 @@ impl SteamSdl {
         button(SdlButton::RightPaddle2, Button::R5);
         button(SdlButton::Guide, Button::Steam);
         button(SdlButton::Misc1, Button::QuickAccess);
+        if pad.vendor_id() == Some(0x057e) && pad.product_id() == Some(0x2069) {
+            button(SdlButton::Misc2, Button::C);
+            button(SdlButton::LeftPaddle1, Button::GL);
+            button(SdlButton::RightPaddle1, Button::GR);
+        }
         state.left = stick(pad, Axis::LeftX, Axis::LeftY);
         state.right = stick(pad, Axis::RightX, Axis::RightY);
         state.triggers = [

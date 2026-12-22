@@ -43,9 +43,12 @@ pub enum Button {
     R5,
     Steam,
     QuickAccess,
+    C,
+    GL,
+    GR,
 }
 impl Button {
-    pub const ALL: [Button; 22] = [
+    pub const ALL: [Button; 25] = [
         Button::South,
         Button::East,
         Button::West,
@@ -68,6 +71,9 @@ impl Button {
         Button::R5,
         Button::Steam,
         Button::QuickAccess,
+        Button::C,
+        Button::GL,
+        Button::GR,
     ];
     /// The name in `horizon-controller.txt` and `horizon-ctl pad`.
     pub fn name(self) -> &'static str {
@@ -94,6 +100,9 @@ impl Button {
             Button::R5 => "r5",
             Button::Steam => "steam",
             Button::QuickAccess => "quick_access",
+            Button::C => "c",
+            Button::GL => "gl",
+            Button::GR => "gr",
         }
     }
     pub fn parse(name: &str) -> Option<Self> {
