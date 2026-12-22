@@ -89,7 +89,7 @@ crc32fast = "1"
 zip = { version = "9.1.3", default-features = false, features = ["deflate"] }
 # Controllers (evdev + libudev on Linux, IOKit on macOS, Windows.Gaming.Input); the `controllers` feature.
 gilrs = { version = "0.11", optional = true }
-sdl3 = { version = "0.23.0", default-features = false, features = ["build-from-source"], optional = true }
+sdl3 = { version = "0.23.0", default-features = false, features = ["build-from-source", "build-from-source-unix-console"], optional = true }
 # The DualSense's rumble, adaptive triggers and lights, and an Xbox One pad's impulse triggers,
 # over HID (gilrs only reads them).
 horizon-dualsense = { path = "../horizon-dualsense", optional = true }

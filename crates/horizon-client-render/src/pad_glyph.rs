@@ -5,7 +5,7 @@
 //! [`GlyphProvider`]. [`Glyph::physical`] instead documents a physical button, independent of
 //! the roles assigned to it.
 use crate::gamepad::{Button, GlyphOf, GlyphStyle, MenuJob, PadSettings};
-use crate::hud::{rgba, HudAtlas, HudBatch};
+use crate::hud::{HudAtlas, HudBatch, rgba};
 use crate::pad_cursor;
 
 /// Prepare fixed-size copies of static controller images for GUI scale 1.
@@ -628,9 +628,11 @@ mod tests {
         ];
         let (_, names) = super::scale_one_images(&images, &[animated.to_owned()]);
         assert!(!names.contains_key(&existing));
-        assert!(names
-            .iter()
-            .any(|(copy, base)| copy != &existing && base == name));
+        assert!(
+            names
+                .iter()
+                .any(|(copy, base)| copy != &existing && base == name)
+        );
         assert!(!names.values().any(|base| base == animated));
         assert!(!names.values().any(|base| base == cursor));
     }

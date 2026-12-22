@@ -688,11 +688,12 @@ impl GlyphStyle {
         GlyphStyle::Steam,
     ];
     /// The style for a pad by its USB ids: Sony's and Nintendo's own, and a few officially licensed
-    /// third-party pads made for their consoles. Microsoft, Valve's Steam Deck and Steam Input's
+    /// third-party pads made for their consoles, and Valve's own hardware. Microsoft, Steam Input's
     /// virtual pad, and everything else look like Xbox.
     pub fn of_device(vendor: Option<u16>, product: Option<u16>) -> Self {
         match (vendor, product) {
-            (Some(0x28de), _) => GlyphStyle::Steam,
+            // 0x11ff is Steam Input's virtual pad, which stands in for any controller.
+            (Some(0x28de), product) if product != Some(0x11ff) => GlyphStyle::Steam,
             (Some(0x054c), _) => GlyphStyle::PlayStation,
             (Some(0x057e), _) => GlyphStyle::Nintendo,
             // HORIPAD 4 FPS and FPS Plus; Razer Raiju; Nacon Revolution Pro.
