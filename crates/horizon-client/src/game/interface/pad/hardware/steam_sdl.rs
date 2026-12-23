@@ -198,7 +198,15 @@ fn trigger(value: i16) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::is_switch_2;
+    use super::{is_steam_physical, is_switch_2};
+
+    #[test]
+    fn recognizes_new_steam_controller_and_excludes_virtual_pad() {
+        assert!(is_steam_physical(Some(0x28de), Some(0x1302)));
+        assert!(is_steam_physical(Some(0x28de), Some(0x1205)));
+        assert!(!is_steam_physical(Some(0x28de), Some(0x11ff)));
+        assert!(!is_steam_physical(Some(0x057e), Some(0x2069)));
+    }
 
     #[test]
     fn recognizes_only_the_switch_2_pro_controller() {

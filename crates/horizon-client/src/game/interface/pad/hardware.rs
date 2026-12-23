@@ -307,6 +307,10 @@ fn xbox_target(gilrs: &gilrs::Gilrs, id: PadId) -> Option<xbox::Target> {
 /// Ultimate 2's Linux/BT rows put the right stick on a2/a3 — without them
 /// look never moves (#4343).
 const EXTRA_SDL_MAPPINGS: &str = concat!(
+    // Steam Controller (2026).  gilrs' bundled database predates this VID/PID;
+    // SDL is the authoritative reader for its physical buttons and paddles.
+    "03000000de2800000213000000000000,Steam Controller,a:b0,b:b1,x:b2,y:b3,back:b6,guide:b7,start:b8,leftstick:b9,rightstick:b10,leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,leftx:a0,lefty:a1,rightx:a3,righty:a4,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,paddle1:b11,paddle2:b12,paddle3:b13,paddle4:b14,platform:Windows,\n",
+    "03000000de2800000313000000000000,Steam Controller,a:b0,b:b1,x:b2,y:b3,back:b6,guide:b7,start:b8,leftstick:b9,rightstick:b10,leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,leftx:a0,lefty:a1,rightx:a3,righty:a4,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,paddle1:b11,paddle2:b12,paddle3:b13,paddle4:b14,platform:Windows,\n",
     "03000000c82d00001260000011010000,8BitDo Ultimate 2,a:b0,b:b1,back:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,paddle1:b17,paddle2:b16,paddle3:b2,paddle4:b5,rightshoulder:b7,rightstick:b14,righttrigger:a4,rightx:a2,righty:a3,start:b11,x:b3,y:b4,platform:Linux,\n",
     "05000000c82d00001260000001000000,8BitDo Ultimate 2,a:b0,b:b1,back:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,paddle1:b17,paddle2:b16,paddle3:b2,paddle4:b5,rightshoulder:b7,rightstick:b14,righttrigger:a4,rightx:a2,righty:a3,start:b11,x:b3,y:b4,platform:Linux,\n",
     "03000000c82d00000b31000014010000,8BitDo Ultimate 2,a:b0,b:b1,back:b6,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b8,leftshoulder:b4,leftstick:b9,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b10,righttrigger:a5,rightx:a3,righty:a4,start:b7,x:b2,y:b3,platform:Linux,\n",
@@ -507,7 +511,7 @@ impl Pads {
                 && let Some(cur) = self.devices.active
                 && joycon_pair::same_pair(cur, id, gilrs)
             {
-                let state = state_for_id(gilrs, cur);
+                let state = state_for_pad(gilrs, cur);
                 keep_peaks(&mut self.peaks, [state.left, state.right]);
             }
             match event {
@@ -582,7 +586,7 @@ impl Pads {
             }
             if moves(&event) {
                 // `gilrs` events are the history; SDL is sampled only for the final state.
-                self.seen.see(&state_for_id(gilrs, cur));
+                self.seen.see(&state_for_pad(gilrs, cur));
             }
         }
         // A pad gilrs lists but never feeds events to is read through the registered
@@ -798,14 +802,18 @@ fn state_for_id(gilrs: &gilrs::Gilrs, id: PadId) -> PadState {
 
 /// Prefer SDL's physical Steam/Switch mapping wherever the pad is routed, including splitscreen.
 fn state_for_pad(gilrs: &gilrs::Gilrs, id: PadId) -> PadState {
-    let pad = gilrs.gamepad(id);
-    if (steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id())
-        || steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id()))
-        && let Some((state, _)) = steam_sdl::state_for(id, pad.vendor_id(), pad.product_id())
-    {
+    if let Some((state, _)) = special_state(gilrs, id) {
         return state;
     }
     state_for_id(gilrs, id)
+}
+
+fn special_state(gilrs: &gilrs::Gilrs, id: PadId) -> Option<(PadState, String)> {
+    let pad = gilrs.connected_gamepad(id)?;
+    (steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id())
+        || steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id()))
+        .then(|| steam_sdl::state_for(id, pad.vendor_id(), pad.product_id()))
+        .flatten()
 }
 
 /// A pad's buttons, sticks and triggers now.
@@ -1137,14 +1145,18 @@ impl PadRouter {
         self.seen.clear();
         while let Some(gilrs::Event { id, event, .. }) = gilrs.next_event() {
             if matches!(event, gilrs::EventType::AxisChanged(..)) {
-                let sticks = sticks_of(&gilrs.gamepad(id));
+                let sticks = special_state(gilrs, id)
+                    .map_or_else(|| sticks_of(&gilrs.gamepad(id)), |(state, _)| {
+                        [state.left, state.right]
+                    });
                 match self.peaks.iter_mut().find(|(pad, _)| *pad == id) {
                     Some((_, peaks)) => keep_peaks(peaks, sticks),
                     None => self.peaks.push((id, sticks)),
                 }
             }
             if moves(&event) {
-                let state = state_of(&gilrs.gamepad(id));
+                let state = special_state(gilrs, id)
+                    .map_or_else(|| state_of(&gilrs.gamepad(id)), |(state, _)| state);
                 seen_by(&mut self.seen, id).see(&state);
             }
             if touched(&event, &gilrs.gamepad(id)) {
