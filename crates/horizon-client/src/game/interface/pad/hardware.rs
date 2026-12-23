@@ -869,8 +869,11 @@ impl PadRouter {
 
     /// The router's own Xbox-class output for pad `id`, opened if the writer can drive it. `None`
     /// for a pad with no routed output of its own (currently a DualSense, or one the writer can't
-    /// reach).
+    /// reach), and with `HORIZON_CONTROLLER_OUTPUT=0`.
     fn link(&mut self, id: PadId) -> Option<usize> {
+        if !horizon_dualsense::output_allowed() {
+            return None;
+        }
         let target = self.gilrs.as_ref().and_then(|g| xbox_pad_target(g, id))?;
         // Open the pad on a frame it isn't vibrating too: a link started on the pulse's own
         // frame has to find the pad first, and a slow one would lose that first vibration.
@@ -914,16 +917,12 @@ impl PadRouter {
         let Some(id) = id else {
             return;
         };
-        // P1's turn lends its game the pad's own output, which plays the pulse on all four
-        // motors already: opening the pad a second time here would fight it.
-        if pads
-            .devices
-            .xbox_output
-            .as_ref()
-            .is_some_and(|output| output.open().is_some())
-        {
-            // The active output owns this pad. Sending the same pulse through gilrs here would
-            // overwrite the WGI/HID state, especially the short impulse-trigger pulse.
+        // P1's turn lends its game the pad's own output. Open, it plays the pulse on all four
+        // motors already; not open, gilrs carries it. Either way a second link here would fight it.
+        if let Some(output) = &pads.devices.xbox_output {
+            if output.open().is_none() {
+                self.play_grips(id, pulses);
+            }
             return;
         }
         // With impulse motors disabled, use gilrs' native force-feedback path for the grips.
@@ -932,26 +931,19 @@ impl PadRouter {
         // A DualShock 4 has no trigger motors, and its lightbar holds the link open: two
         // backends on one pad would cut each other off.
         if !impulse && cfg!(windows) && !self.is_dualshock(id) {
-            if let Some(gilrs) = self.gilrs.as_mut() {
-                self.rumbles
-                    .extend(pulses.into_iter().filter_map(|p| play_pulse(gilrs, id, p)));
-            }
+            self.play_grips(id, pulses);
             return;
         }
-        let Some(index) = self.link(id) else {
-            // A pad the output can't drive (a DualSense without its link): gilrs' force feedback
-            // still buzzes its grips.
-            if !pulses.is_empty()
-                && let Some(gilrs) = self.gilrs.as_mut()
-            {
-                self.rumbles
-                    .extend(pulses.into_iter().filter_map(|p| play_pulse(gilrs, id, p)));
-            }
+        // A pad the output can't drive (a DualSense), or one it hasn't opened (still looking, or
+        // Linux without access to its hidraw node): gilrs' force feedback still buzzes its grips.
+        // Never both at once: they overwrite each other's state.
+        let Some(index) = self
+            .link(id)
+            .filter(|&index| self.xbox[index].2.open().is_some())
+        else {
+            self.play_grips(id, pulses);
             return;
         };
-        if pulses.is_empty() {
-            return;
-        }
         for pulse in &pulses {
             self.xbox[index].2.rumble({
                 if pulse.strong == 0.0 && pulse.weak == 0.0 && impulse {
@@ -975,9 +967,14 @@ impl PadRouter {
                 }
             });
         }
-        // The Xbox link is exclusive. Do not also send this pulse through gilrs while WGI/HID is
-        // opening: the two backends can overwrite each other's state and make the strength
-        // intermittent. gilrs is used only by the no-link branch above.
+    }
+
+    /// Play `pulses` on pad `id`'s grips through gilrs' force feedback.
+    fn play_grips(&mut self, id: PadId, pulses: Vec<gamepad::Pulse>) {
+        if let Some(gilrs) = self.gilrs.as_mut() {
+            self.rumbles
+                .extend(pulses.into_iter().filter_map(|p| play_pulse(gilrs, id, p)));
+        }
     }
 
     /// Whether the router's writer drives pad `id` as a DualShock 4, the one pad whose lightbar
@@ -1001,7 +998,6 @@ impl PadRouter {
             return;
         };
         let Some(index) = self.link(id) else {
-            // DualSense and other non-Xbox pads have no router lightbar writer yet.
             return;
         };
         let shown = self.lights.iter_mut().find(|(pad, _)| *pad == id);
