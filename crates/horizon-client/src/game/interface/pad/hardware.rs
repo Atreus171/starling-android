@@ -815,7 +815,9 @@ fn state_of(pad: &gilrs::Gamepad) -> PadState {
     for button in Button::ALL {
         if !matches!(button, Button::LeftTrigger | Button::RightTrigger) {
             let named = face_buttons::named(gilrs_button(button), crossed);
-            state.set(button, pad.is_pressed(named));
+            if named != gilrs::Button::Unknown {
+                state.set(button, pad.is_pressed(named));
+            }
         }
     }
     [state.left, state.right] = sticks_of(pad);
