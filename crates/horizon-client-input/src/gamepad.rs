@@ -37,18 +37,9 @@ pub enum Button {
     DPadDown,
     DPadLeft,
     DPadRight,
-    L4,
-    L5,
-    R4,
-    R5,
-    Steam,
-    QuickAccess,
-    C,
-    GL,
-    GR,
 }
 impl Button {
-    pub const ALL: [Button; 25] = [
+    pub const ALL: [Button; 16] = [
         Button::South,
         Button::East,
         Button::West,
@@ -65,15 +56,6 @@ impl Button {
         Button::DPadDown,
         Button::DPadLeft,
         Button::DPadRight,
-        Button::L4,
-        Button::L5,
-        Button::R4,
-        Button::R5,
-        Button::Steam,
-        Button::QuickAccess,
-        Button::C,
-        Button::GL,
-        Button::GR,
     ];
     /// The name in `horizon-controller.txt` and `horizon-ctl pad`.
     pub fn name(self) -> &'static str {
@@ -94,15 +76,6 @@ impl Button {
             Button::DPadDown => "down",
             Button::DPadLeft => "left",
             Button::DPadRight => "right",
-            Button::L4 => "l4",
-            Button::L5 => "l5",
-            Button::R4 => "r4",
-            Button::R5 => "r5",
-            Button::Steam => "steam",
-            Button::QuickAccess => "quick_access",
-            Button::C => "c",
-            Button::GL => "gl",
-            Button::GR => "gr",
         }
     }
     pub fn parse(name: &str) -> Option<Self> {
@@ -698,10 +671,10 @@ impl GlyphStyle {
     ];
     /// The style for a pad by its USB ids: Sony's and Nintendo's own, and a few officially licensed
     /// third-party pads made for their consoles, and Valve's own hardware. Microsoft, Steam Input's
-    /// virtual pad, and everything else look like Xbox.
+    /// virtual pad (which stands in for any controller), and everything else look like Xbox.
     pub fn of_device(vendor: Option<u16>, product: Option<u16>) -> Self {
         match (vendor, product) {
-            // 0x11ff is Steam Input's virtual pad, which stands in for any controller.
+            // 0x11ff is Steam Input's virtual pad.
             (Some(0x28de), product) if product != Some(0x11ff) => GlyphStyle::Steam,
             (Some(0x054c), _) => GlyphStyle::PlayStation,
             (Some(0x057e), _) => GlyphStyle::Nintendo,

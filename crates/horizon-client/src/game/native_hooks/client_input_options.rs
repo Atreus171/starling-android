@@ -93,22 +93,15 @@ impl Game<'_> {
     fn pad_input_glyph(&self, glyph: Glyph) -> InputGlyph {
         let (family, button) = glyph.art_input();
         let family = match family {
-            GlyphStyle::Auto | GlyphStyle::Xbox => ControllerGlyphFamily::Xbox,
+            // The mod API has no Steam family; its letters are Xbox's.
+            GlyphStyle::Auto | GlyphStyle::Xbox | GlyphStyle::Steam => ControllerGlyphFamily::Xbox,
             GlyphStyle::PlayStation => ControllerGlyphFamily::PlayStation,
             GlyphStyle::Nintendo => ControllerGlyphFamily::Nintendo,
-            GlyphStyle::Steam => ControllerGlyphFamily::Xbox,
-        };
-        let Some(button) = api_button(button) else {
-            return mod_api::__private::game::input_glyph(
-                glyph.label().into(),
-                [pad_glyph::width(&self.gui.atlas, glyph), pad_glyph::HEIGHT],
-                None,
-            );
         };
         mod_api::__private::game::input_glyph(
             glyph.label().into(),
             [pad_glyph::width(&self.gui.atlas, glyph), pad_glyph::HEIGHT],
-            Some((family, button)),
+            Some((family, api_button(button))),
         )
     }
 
@@ -152,10 +145,9 @@ impl Game<'_> {
 // are not engine button numbers.
 macro_rules! controller_buttons {
     ($($button:ident),+ $(,)?) => {
-        fn api_button(button: Button) -> Option<ControllerButton> {
+        fn api_button(button: Button) -> ControllerButton {
             match button {
-                $(Button::$button => Some(ControllerButton::$button),)+
-                _ => None,
+                $(Button::$button => ControllerButton::$button,)+
             }
         }
 
