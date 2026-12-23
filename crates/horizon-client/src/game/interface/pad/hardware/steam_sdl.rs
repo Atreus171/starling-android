@@ -24,6 +24,13 @@ struct SteamSdl {
     scan_pending: bool,
 }
 
+const SDL_EXTRA_MAPPINGS: [&str; 4] = [
+    "03000000de2800000213000000000000,Steam Controller,a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,paddle1:b12,paddle2:b13,paddle3:b14,paddle4:b15,misc1:b11,misc2:b16,touchpad:b17,misc3:b19,misc4:b18,misc5:b21,misc6:b20,platform:Windows,",
+    "03000000de2800000313000000000000,Steam Controller,a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,paddle1:b12,paddle2:b13,paddle3:b14,paddle4:b15,misc1:b11,misc2:b16,touchpad:b17,misc3:b19,misc4:b18,misc5:b21,misc6:b20,platform:Windows,",
+    "03000000de2800000512000000000000,Steam Deck,a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,paddle1:b12,paddle2:b13,paddle3:b14,paddle4:b15,misc1:b11,misc2:b16,touchpad:b17,misc3:b19,misc4:b18,platform:Windows,",
+    "030000007e0500006920000000000000,Nintendo Switch 2 Pro Controller,a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,misc1:b11,misc2:b12,paddle1:b13,paddle2:b14,platform:Windows,",
+];
+
 pub(super) fn is_steam_physical(vendor: Option<u16>, product: Option<u16>) -> bool {
     vendor == Some(0x28de) && product != Some(0x11ff)
 }
@@ -37,6 +44,9 @@ impl SteamSdl {
         let sdl = sdl3::init().ok()?;
         let events = sdl.event_pump().ok()?;
         let gamepad = sdl.gamepad().ok()?;
+        for mapping in SDL_EXTRA_MAPPINGS {
+            let _ = gamepad.add_mapping(mapping);
+        }
         Some(Self {
             _sdl: sdl,
             events,
@@ -169,8 +179,16 @@ fn sample(pad: &Gamepad) -> (PadState, String) {
     button(SdlButton::East, Button::East);
     button(SdlButton::West, Button::West);
     button(SdlButton::North, Button::North);
-    button(SdlButton::Back, Button::Select);
-    button(SdlButton::Start, Button::Start);
+    let triton = matches!(pad.product_id(), Some(0x1302) | Some(0x1303));
+    if triton {
+        // Triton's SDL HID report labels these two physical buttons opposite
+        // to Horizon's Select/Start convention.
+        button(SdlButton::Back, Button::Start);
+        button(SdlButton::Start, Button::Select);
+    } else {
+        button(SdlButton::Back, Button::Select);
+        button(SdlButton::Start, Button::Start);
+    }
     button(SdlButton::LeftShoulder, Button::LeftBumper);
     button(SdlButton::RightShoulder, Button::RightBumper);
     button(SdlButton::LeftStick, Button::LeftStick);
