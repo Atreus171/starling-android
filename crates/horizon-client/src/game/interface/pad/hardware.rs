@@ -499,6 +499,15 @@ impl Pads {
     pub(super) fn read(&mut self) -> PadState {
         self.start();
         let Some(gilrs) = self.devices.gilrs.as_mut() else {
+            if let Some((state, name, vendor, product)) = steam_sdl::state_any() {
+                self.device = Some(Device {
+                    name,
+                    vendor: Some(vendor),
+                    product: Some(product),
+                });
+                self.style = GlyphStyle::of_device(Some(vendor), Some(product));
+                return state;
+            }
             return PadState::default();
         };
         let active = self.devices.active;
@@ -608,6 +617,20 @@ impl Pads {
                     break;
                 }
             }
+        }
+        // A Steam/Switch controller may be visible to SDL HIDAPI but absent
+        // from gilrs entirely. Keep solo input working in that case too.
+        if self.devices.active.is_none()
+            && let Some((state, name, vendor, product)) = steam_sdl::state_any()
+        {
+            self.device = Some(Device {
+                name,
+                vendor: Some(vendor),
+                product: Some(product),
+            });
+            self.style = GlyphStyle::of_device(Some(vendor), Some(product));
+            self.seen = gamepad::Seen::default();
+            return state;
         }
         // A pad gilrs lists but never feeds events to is read through the registered
         // fallback backend once its silence runs out; a pad that talks again takes its

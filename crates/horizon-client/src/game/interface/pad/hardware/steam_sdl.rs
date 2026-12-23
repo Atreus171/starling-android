@@ -20,6 +20,7 @@ struct SteamSdl {
     pads: HashMap<gilrs::GamepadId, (JoystickId, Gamepad)>,
     targets: HashMap<gilrs::GamepadId, (Option<u16>, Option<u16>)>,
     unmatched: HashSet<gilrs::GamepadId>,
+    solo: Option<(JoystickId, Gamepad)>,
     scan_pending: bool,
 }
 
@@ -43,6 +44,7 @@ impl SteamSdl {
             pads: HashMap::new(),
             targets: HashMap::new(),
             unmatched: HashSet::new(),
+            solo: None,
             scan_pending: true,
         })
     }
@@ -116,43 +118,87 @@ impl SteamSdl {
         if vendor != pad.vendor_id() || product.is_some() && product != pad.product_id() {
             return None;
         }
-        let mut state = PadState::default();
-        let mut button = |sdl, horizon| state.set(horizon, pad.button(sdl));
-        button(SdlButton::South, Button::South);
-        button(SdlButton::East, Button::East);
-        button(SdlButton::West, Button::West);
-        button(SdlButton::North, Button::North);
-        button(SdlButton::Back, Button::Select);
-        button(SdlButton::Start, Button::Start);
-        button(SdlButton::LeftShoulder, Button::LeftBumper);
-        button(SdlButton::RightShoulder, Button::RightBumper);
-        button(SdlButton::LeftStick, Button::LeftStick);
-        button(SdlButton::RightStick, Button::RightStick);
-        button(SdlButton::DPadUp, Button::DPadUp);
-        button(SdlButton::DPadDown, Button::DPadDown);
-        button(SdlButton::DPadLeft, Button::DPadLeft);
-        button(SdlButton::DPadRight, Button::DPadRight);
-        if is_switch_2(pad.vendor_id(), pad.product_id()) {
-            button(SdlButton::Misc2, Button::C);
-            button(SdlButton::LeftPaddle1, Button::GL);
-            button(SdlButton::RightPaddle1, Button::GR);
-        } else {
-            button(SdlButton::LeftPaddle1, Button::L4);
-            button(SdlButton::LeftPaddle2, Button::L5);
-            button(SdlButton::RightPaddle1, Button::R4);
-            button(SdlButton::RightPaddle2, Button::R5);
+        Some(sample(pad))
+    }
+
+    fn state_any(&mut self) -> Option<(PadState, String, u16, u16)> {
+        self.gamepad.update();
+        self.events.poll_iter().for_each(drop);
+        let current = self.solo.as_ref().and_then(|(id, pad)| {
+            pad.connected()
+                .then_some((*id, pad.vendor_id()?, pad.product_id()?))
+        });
+        let (sdl_id, vendor, product) = current.or_else(|| {
+            self.gamepad
+                .gamepads()
+                .ok()?
+                .into_iter()
+                .find_map(|id| {
+                    let vendor = self.gamepad.vendor_for_id(id)?;
+                    let product = self.gamepad.product_for_id(id)?;
+                    (is_steam_physical(Some(vendor), Some(product))
+                        || is_switch_2(Some(vendor), Some(product)))
+                        .then_some((id, vendor, product))
+                })
+        })?;
+        if self.solo.as_ref().is_none_or(|(id, pad)| {
+            *id != sdl_id || !pad.connected()
+        }) {
+            log::info!(
+                    "SDL controller connected: {} ({vendor:04x}:{product:04x})",
+                    self.gamepad
+                        .name_for_id(sdl_id)
+                    .unwrap_or_else(|_| "Steam/Switch controller".to_owned())
+                );
+            self.solo = Some((sdl_id, self.gamepad.open(sdl_id).ok()?));
         }
-        state.left = stick(pad, Axis::LeftX, Axis::LeftY);
-        state.right = stick(pad, Axis::RightX, Axis::RightY);
-        state.triggers = [
-            trigger(pad.axis(Axis::TriggerLeft)),
-            trigger(pad.axis(Axis::TriggerRight)),
-        ];
+        let (_, pad) = self.solo.as_ref()?;
         Some((
-            state,
+            sample(pad).0,
             pad.name().unwrap_or_else(|| "Steam Controller".into()),
+            vendor,
+            product,
         ))
     }
+}
+
+fn sample(pad: &Gamepad) -> (PadState, String) {
+    let mut state = PadState::default();
+    let mut button = |sdl, horizon| state.set(horizon, pad.button(sdl));
+    button(SdlButton::South, Button::South);
+    button(SdlButton::East, Button::East);
+    button(SdlButton::West, Button::West);
+    button(SdlButton::North, Button::North);
+    button(SdlButton::Back, Button::Select);
+    button(SdlButton::Start, Button::Start);
+    button(SdlButton::LeftShoulder, Button::LeftBumper);
+    button(SdlButton::RightShoulder, Button::RightBumper);
+    button(SdlButton::LeftStick, Button::LeftStick);
+    button(SdlButton::RightStick, Button::RightStick);
+    button(SdlButton::DPadUp, Button::DPadUp);
+    button(SdlButton::DPadDown, Button::DPadDown);
+    button(SdlButton::DPadLeft, Button::DPadLeft);
+    button(SdlButton::DPadRight, Button::DPadRight);
+    if is_switch_2(pad.vendor_id(), pad.product_id()) {
+        button(SdlButton::Misc2, Button::C);
+        button(SdlButton::LeftPaddle1, Button::GL);
+        button(SdlButton::RightPaddle1, Button::GR);
+    } else {
+        button(SdlButton::LeftPaddle1, Button::L4);
+        button(SdlButton::LeftPaddle2, Button::L5);
+        button(SdlButton::RightPaddle1, Button::R4);
+        button(SdlButton::RightPaddle2, Button::R5);
+    }
+    state.left = stick(pad, Axis::LeftX, Axis::LeftY);
+    state.right = stick(pad, Axis::RightX, Axis::RightY);
+    state.triggers = [
+        trigger(pad.axis(Axis::TriggerLeft)),
+        trigger(pad.axis(Axis::TriggerRight)),
+    ];
+    (
+        state,
+        pad.name().unwrap_or_else(|| "Steam Controller".into()),
+    )
 }
 
 thread_local! {
@@ -177,6 +223,20 @@ pub(super) fn state_for(
             *failed_at = reader.is_none().then(Instant::now);
         }
         reader.as_mut().and_then(|reader| reader.state_for(id, vendor, product))
+    })
+}
+
+pub(super) fn state_any() -> Option<(PadState, String, u16, u16)> {
+    READER.with(|reader| {
+        let (reader, failed_at) = &mut *reader.borrow_mut();
+        if reader.is_none() {
+            if failed_at.is_some_and(|at| at.elapsed() < RETRY_DELAY) {
+                return None;
+            }
+            *reader = SteamSdl::open();
+            *failed_at = reader.is_none().then(Instant::now);
+        }
+        reader.as_mut().and_then(SteamSdl::state_any)
     })
 }
 
