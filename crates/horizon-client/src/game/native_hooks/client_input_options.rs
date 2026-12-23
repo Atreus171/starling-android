@@ -92,8 +92,12 @@ impl Game<'_> {
 
     fn pad_input_glyph(&self, glyph: Glyph) -> InputGlyph {
         let (family, button) = glyph.art_input();
+        // The mod API has no Steam family: a mod's prompt is an Xbox one, label and picture alike.
+        let glyph = match family {
+            GlyphStyle::Steam => Glyph::physical(button, GlyphStyle::Xbox),
+            _ => glyph,
+        };
         let family = match family {
-            // The mod API has no Steam family; its letters are Xbox's.
             GlyphStyle::Auto | GlyphStyle::Xbox | GlyphStyle::Steam => ControllerGlyphFamily::Xbox,
             GlyphStyle::PlayStation => ControllerGlyphFamily::PlayStation,
             GlyphStyle::Nintendo => ControllerGlyphFamily::Nintendo,
