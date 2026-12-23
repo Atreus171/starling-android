@@ -36,6 +36,24 @@ pub enum ControllerButton {
     DPadLeft,
     /// Right on the directional pad.
     DPadRight,
+    /// Steam controller left rear paddle 1.
+    L4,
+    /// Steam controller left rear paddle 2.
+    L5,
+    /// Steam controller right rear paddle 1.
+    R4,
+    /// Steam controller right rear paddle 2.
+    R5,
+    /// Steam controller logo button.
+    Steam,
+    /// Steam controller quick-access button.
+    QuickAccess,
+    /// Nintendo Switch 2 C button.
+    C,
+    /// Nintendo Switch 2 left grip button.
+    GL,
+    /// Nintendo Switch 2 right grip button.
+    GR,
 }
 
 /// The artwork family selected for a controller prompt, including the player's override.

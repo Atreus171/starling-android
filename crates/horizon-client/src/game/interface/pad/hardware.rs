@@ -509,7 +509,7 @@ impl Pads {
                 && let Some(cur) = self.devices.active
                 && joycon_pair::same_pair(cur, id, gilrs)
             {
-                let state = state_for_id(gilrs, cur);
+                let state = state_for_pad(gilrs, cur);
                 keep_peaks(&mut self.peaks, [state.left, state.right]);
             }
             match event {
@@ -583,7 +583,7 @@ impl Pads {
                 self.seen = gamepad::Seen::broken();
             }
             if moves(&event) {
-                self.seen.see(&state_for_id(gilrs, cur));
+                self.seen.see(&state_for_pad(gilrs, cur));
             }
         }
         // A pad gilrs lists but never feeds events to is read through the registered
@@ -678,7 +678,7 @@ impl Pads {
             .active
             .and_then(|id| xbox_target(gilrs, id))
             .unwrap_or(xbox::Target::ANY);
-        if (pad.vendor_id() == Some(0x28de)
+        if (steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id())
             || steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id()))
             && let Some((state, _)) = steam_sdl::state_for(pad.vendor_id(), pad.product_id())
         {
@@ -794,6 +794,18 @@ fn state_for_id(gilrs: &gilrs::Gilrs, id: PadId) -> PadState {
         );
     }
     state_of(&gilrs.gamepad(id))
+}
+
+/// Prefer SDL's physical Steam/Switch mapping wherever the pad is routed, including splitscreen.
+fn state_for_pad(gilrs: &gilrs::Gilrs, id: PadId) -> PadState {
+    let pad = gilrs.gamepad(id);
+    if (steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id())
+        || steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id()))
+        && let Some((state, _)) = steam_sdl::state_for(pad.vendor_id(), pad.product_id())
+    {
+        return state;
+    }
+    state_for_id(gilrs, id)
 }
 
 /// A pad's buttons, sticks and triggers now.
@@ -1206,7 +1218,7 @@ impl PadRouter {
         self.gilrs
             .as_ref()
             .filter(|g| g.connected_gamepad(id).is_some())
-            .map_or_else(PadState::default, |g| state_for_id(g, id))
+            .map_or_else(PadState::default, |g| state_for_pad(g, id))
     }
 
     /// Its glyphs (Xbox, PlayStation, Nintendo), as `read` finds them for the active pad.

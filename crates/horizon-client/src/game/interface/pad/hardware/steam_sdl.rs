@@ -4,13 +4,21 @@
 //! sensors and motion reports are not part of Horizon's controller model.
 
 use horizon_client::gamepad::{Button, PadState};
+use sdl3::event::Event;
 use sdl3::gamepad::{Axis, Button as SdlButton, Gamepad};
 use std::cell::RefCell;
 
 struct SteamSdl {
     _sdl: sdl3::Sdl,
+    events: sdl3::EventPump,
     gamepad: sdl3::GamepadSubsystem,
     pad: Option<Gamepad>,
+    target: Option<(Option<u16>, Option<u16>)>,
+    scan_pending: bool,
+}
+
+pub(super) fn is_steam_physical(vendor: Option<u16>, product: Option<u16>) -> bool {
+    vendor == Some(0x28de) && product != Some(0x11ff)
 }
 
 pub(super) fn is_switch_2(vendor: Option<u16>, product: Option<u16>) -> bool {
@@ -20,29 +28,38 @@ pub(super) fn is_switch_2(vendor: Option<u16>, product: Option<u16>) -> bool {
 impl SteamSdl {
     fn open() -> Option<Self> {
         let sdl = sdl3::init().ok()?;
+        let events = sdl.event_pump().ok()?;
         let gamepad = sdl.gamepad().ok()?;
-        let reader = Self {
+        Some(Self {
             _sdl: sdl,
+            events,
             gamepad,
             pad: None,
-        };
-        Some(reader)
+            target: None,
+            scan_pending: true,
+        })
     }
 
-    fn find_pad(&mut self) {
-        if self.pad.as_ref().is_some_and(Gamepad::connected) {
+    fn find_pad(&mut self, vendor: Option<u16>, product: Option<u16>) {
+        if self.pad.as_ref().is_some_and(Gamepad::connected)
+            && self.target == Some((vendor, product))
+        {
             return;
         }
+        self.pad = None;
+        self.target = Some((vendor, product));
+        self.scan_pending = false;
         self.pad = self
             .gamepad
             .gamepads()
             .ok()
             .into_iter()
             .flatten()
-            .filter_map(|id| self.gamepad.open(id).ok())
-            .find(|pad| {
-                pad.vendor_id() == Some(0x28de) || is_switch_2(pad.vendor_id(), pad.product_id())
-            });
+            .find(|&id| {
+                self.gamepad.vendor_for_id(id) == vendor
+                    && (product.is_none() || self.gamepad.product_for_id(id) == product)
+            })
+            .and_then(|id| self.gamepad.open(id).ok());
     }
 
     /// Reads the Steam pad matching the gilrs device, returning its complete
@@ -53,7 +70,18 @@ impl SteamSdl {
         product: Option<u16>,
     ) -> Option<(PadState, String)> {
         self.gamepad.update();
-        self.find_pad();
+        let added = self.events.poll_iter().any(|event| {
+            matches!(event, Event::GamepadAdded { .. } | Event::GamepadRemoved { .. })
+        });
+        if added {
+            self.scan_pending = true;
+        }
+        if self.target != Some((vendor, product)) {
+            self.scan_pending = true;
+        }
+        if self.scan_pending {
+            self.find_pad(vendor, product);
+        }
         let pad = self.pad.as_ref()?;
         if vendor != pad.vendor_id() || product.is_some() && product != pad.product_id() {
             return None;
@@ -74,16 +102,17 @@ impl SteamSdl {
         button(SdlButton::DPadDown, Button::DPadDown);
         button(SdlButton::DPadLeft, Button::DPadLeft);
         button(SdlButton::DPadRight, Button::DPadRight);
-        button(SdlButton::LeftPaddle1, Button::L4);
-        button(SdlButton::LeftPaddle2, Button::L5);
-        button(SdlButton::RightPaddle1, Button::R4);
-        button(SdlButton::RightPaddle2, Button::R5);
         button(SdlButton::Guide, Button::Steam);
         button(SdlButton::Misc1, Button::QuickAccess);
         if is_switch_2(pad.vendor_id(), pad.product_id()) {
             button(SdlButton::Misc2, Button::C);
             button(SdlButton::LeftPaddle1, Button::GL);
             button(SdlButton::RightPaddle1, Button::GR);
+        } else {
+            button(SdlButton::LeftPaddle1, Button::L4);
+            button(SdlButton::LeftPaddle2, Button::L5);
+            button(SdlButton::RightPaddle1, Button::R4);
+            button(SdlButton::RightPaddle2, Button::R5);
         }
         state.left = stick(pad, Axis::LeftX, Axis::LeftY);
         state.right = stick(pad, Axis::RightX, Axis::RightY);
@@ -105,7 +134,7 @@ thread_local! {
 pub(super) fn state_for(vendor: Option<u16>, product: Option<u16>) -> Option<(PadState, String)> {
     READER.with(|reader| {
         let mut reader = reader.borrow_mut();
-        if reader.is_none() {
+        if reader.is_none() && (is_steam_physical(vendor, product) || is_switch_2(vendor, product)) {
             *reader = SteamSdl::open();
         }
         reader.as_mut().and_then(|reader| reader.state_for(vendor, product))
