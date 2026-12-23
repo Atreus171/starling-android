@@ -307,10 +307,11 @@ fn xbox_target(gilrs: &gilrs::Gilrs, id: PadId) -> Option<xbox::Target> {
 /// Ultimate 2's Linux/BT rows put the right stick on a2/a3 — without them
 /// look never moves (#4343).
 const EXTRA_SDL_MAPPINGS: &str = concat!(
-    // Steam Controller (2026).  gilrs' bundled database predates this VID/PID;
-    // SDL is the authoritative reader for its physical buttons and paddles.
-    "03000000de2800000213000000000000,Steam Controller,a:b0,b:b1,x:b2,y:b3,back:b6,guide:b7,start:b8,leftstick:b9,rightstick:b10,leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,leftx:a0,lefty:a1,rightx:a3,righty:a4,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,paddle1:b11,paddle2:b12,paddle3:b13,paddle4:b14,platform:Windows,\n",
-    "03000000de2800000313000000000000,Steam Controller,a:b0,b:b1,x:b2,y:b3,back:b6,guide:b7,start:b8,leftstick:b9,rightstick:b10,leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,leftx:a0,lefty:a1,rightx:a3,righty:a4,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,paddle1:b11,paddle2:b12,paddle3:b13,paddle4:b14,platform:Windows,\n",
+    // Triton reports its physical button bitfield in this order.  SDL's native
+    // Triton HID driver remains authoritative for the sampled state; this row
+    // only gives gilrs a usable identity/event mapping for connection/activation.
+    "03000000de2800000213000000000000,Steam Controller,a:b0,b:b1,x:b2,y:b3,back:b14,guide:b16,start:b6,leftstick:b15,rightstick:b5,leftshoulder:b19,rightshoulder:b9,dpdown:b10,dpleft:b12,dpright:b11,dpup:b13,paddle1:b17,paddle2:b18,paddle3:b7,paddle4:b8,platform:Windows,\n",
+    "03000000de2800000313000000000000,Steam Controller,a:b0,b:b1,x:b2,y:b3,back:b14,guide:b16,start:b6,leftstick:b15,rightstick:b5,leftshoulder:b19,rightshoulder:b9,dpdown:b10,dpleft:b12,dpright:b11,dpup:b13,paddle1:b17,paddle2:b18,paddle3:b7,paddle4:b8,platform:Windows,\n",
     "03000000c82d00001260000011010000,8BitDo Ultimate 2,a:b0,b:b1,back:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,paddle1:b17,paddle2:b16,paddle3:b2,paddle4:b5,rightshoulder:b7,rightstick:b14,righttrigger:a4,rightx:a2,righty:a3,start:b11,x:b3,y:b4,platform:Linux,\n",
     "05000000c82d00001260000001000000,8BitDo Ultimate 2,a:b0,b:b1,back:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,paddle1:b17,paddle2:b16,paddle3:b2,paddle4:b5,rightshoulder:b7,rightstick:b14,righttrigger:a4,rightx:a2,righty:a3,start:b11,x:b3,y:b4,platform:Linux,\n",
     "03000000c82d00000b31000014010000,8BitDo Ultimate 2,a:b0,b:b1,back:b6,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b8,leftshoulder:b4,leftstick:b9,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b10,righttrigger:a5,rightx:a3,righty:a4,start:b7,x:b2,y:b3,platform:Linux,\n",
@@ -589,6 +590,25 @@ impl Pads {
                 self.seen.see(&state_for_pad(gilrs, cur));
             }
         }
+        // SDL exposes Steam/Switch-specific buttons that may not produce a gilrs
+        // event. Select the physical pad from its sampled SDL state as well, so
+        // pressing an extra paddle can start input and controller rebinding.
+        if self.devices.active.is_none() {
+            let ids: Vec<_> = gilrs.gamepads().map(|(id, _)| id).collect();
+            for id in ids {
+                let state = state_for_pad(gilrs, id);
+                if meaningful_input(state) {
+                    self.devices.active = Some(id);
+                    self.seen = gamepad::Seen::broken();
+                    log_first_input(
+                        &mut self.devices.heard,
+                        id,
+                        &gilrs.gamepad(id),
+                    );
+                    break;
+                }
+            }
+        }
         // A pad gilrs lists but never feeds events to is read through the registered
         // fallback backend once its silence runs out; a pad that talks again takes its
         // input back.
@@ -814,6 +834,16 @@ fn special_state(gilrs: &gilrs::Gilrs, id: PadId) -> Option<(PadState, String)> 
         || steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id()))
         .then(|| steam_sdl::state_for(id, pad.vendor_id(), pad.product_id()))
         .flatten()
+}
+
+fn meaningful_input(state: PadState) -> bool {
+    state.buttons != 0
+        || state.triggers.iter().any(|value| *value > 0.1)
+        || state
+            .left
+            .into_iter()
+            .chain(state.right)
+            .any(|value| value.abs() > 0.2)
 }
 
 /// A pad's buttons, sticks and triggers now.
