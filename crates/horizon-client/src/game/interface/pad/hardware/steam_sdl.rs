@@ -21,12 +21,11 @@ impl SteamSdl {
     fn open() -> Option<Self> {
         let sdl = sdl3::init().ok()?;
         let gamepad = sdl.gamepad().ok()?;
-        let mut reader = Self {
+        let reader = Self {
             _sdl: sdl,
             gamepad,
             pad: None,
         };
-        reader.find_pad();
         Some(reader)
     }
 
@@ -103,20 +102,13 @@ thread_local! {
     static READER: RefCell<Option<SteamSdl>> = const { RefCell::new(None) };
 }
 
-pub(super) fn open() {
-    READER.with(|reader| {
-        if reader.borrow().is_none() {
-            *reader.borrow_mut() = SteamSdl::open();
-        }
-    });
-}
-
 pub(super) fn state_for(vendor: Option<u16>, product: Option<u16>) -> Option<(PadState, String)> {
     READER.with(|reader| {
-        reader
-            .borrow_mut()
-            .as_mut()
-            .and_then(|reader| reader.state_for(vendor, product))
+        let mut reader = reader.borrow_mut();
+        if reader.is_none() {
+            *reader = SteamSdl::open();
+        }
+        reader.as_mut().and_then(|reader| reader.state_for(vendor, product))
     })
 }
 

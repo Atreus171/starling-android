@@ -19,7 +19,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 #[cfg(not(target_os = "ios"))]
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 #[cfg(not(target_os = "ios"))]
@@ -329,7 +329,7 @@ impl Xbox {
                     device.write(&usb(motors))?;
                 }
                 (Frame::Gip, Transport::Bluetooth) => {
-                    device.write(&bluetooth(motors))?;
+                    write_xbox_bluetooth(device, &bluetooth(motors))?;
                 }
                 // The trigger levels are dropped: a DualShock 4 has no trigger motors. Over
                 // Bluetooth the report takes the interrupt pipe first: see `write_bluetooth`.
@@ -376,6 +376,16 @@ impl Xbox {
     }
 }
 
+/// Windows may report an overlapped Bluetooth Xbox write as ERROR_IO_PENDING after
+/// the driver has accepted the report. That is success, not a disconnected pad.
+fn write_xbox_bluetooth(device: &HidDevice, report: &[u8]) -> std::result::Result<(), HidError> {
+    match device.write(report) {
+        Ok(_) => Ok(()),
+        Err(error) if io_pending(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// A report over Bluetooth. The interrupt-out pipe is the one a DualShock 4 listens to, as SDL
 /// (`SDL_hidapi_ps4.c`) and DS4Windows (`DS4Device.writeOutput`) send it. The control pipe
 /// (`send_output_report`, Set_Report) is the fallback for a stack that refuses the interrupt
@@ -407,6 +417,7 @@ fn send_bluetooth<E: std::fmt::Display>(
 ) -> std::result::Result<(), E> {
     match interrupt(report) {
         Ok(()) => Ok(()),
+        Err(interrupt) if io_pending(&interrupt) => Ok(()),
         Err(interrupt) => match control(report) {
             Ok(()) => {
                 // A stack that needs the control pipe is unusual: say so once, not per report.
@@ -421,6 +432,12 @@ fn send_bluetooth<E: std::fmt::Display>(
             Err(_) => Err(interrupt),
         },
     }
+}
+
+/// hidapi exposes Windows' ERROR_IO_PENDING as text on this path.
+fn io_pending(error: &impl std::fmt::Display) -> bool {
+    let error = error.to_string().to_ascii_lowercase();
+    error.contains("0x000003e5") || error.contains("error_io_pending")
 }
 
 /// Everywhere else the interrupt-out pipe is the path hidapi and SDL take, and it delivers.
@@ -586,12 +603,33 @@ impl Link {
         if !crate::output_allowed() {
             return Link::closed();
         }
+        Link::spawn(move |open, rx| Writer::new(open, target).run(rx))
+    }
+
+    /// Retarget without joining the old writer on the caller (render) thread. The replacement
+    /// writer owns the handoff: it waits for the old writer to stop before scanning the target.
+    #[cfg(not(target_os = "ios"))]
+    pub fn retarget(&mut self, target: Target) {
+        if crate::output_allowed() {
+            let old = std::mem::replace(self, Link::closed());
+            *self = Link::spawn(move |open, rx| {
+                drop(old);
+                Writer::new(open, target).run(rx);
+            });
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn retarget(&mut self, _target: Target) {}
+
+    #[cfg(not(target_os = "ios"))]
+    fn spawn(writer: impl FnOnce(Arc<AtomicU8>, Receiver<Message>) + Send + 'static) -> Link {
         let (tx, rx) = mpsc::channel();
         let open = Arc::new(AtomicU8::new(0));
         let shown = open.clone();
         let thread = std::thread::Builder::new()
             .name("xbox".into())
-            .spawn(move || Writer::new(shown, target).run(rx))
+            .spawn(move || writer(shown, rx))
             .map_err(|e| log::warn!("Horizon: Xbox output: {e}"))
             .ok();
         Link {
