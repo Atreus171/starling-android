@@ -37,22 +37,25 @@ pub enum ControllerButton {
     /// Right on the directional pad.
     DPadRight,
     /// Steam controller left rear paddle 1.
+    #[wire(since = 5, absent = Self::South)]
     L4,
     /// Steam controller left rear paddle 2.
+    #[wire(since = 5, absent = Self::South)]
     L5,
     /// Steam controller right rear paddle 1.
+    #[wire(since = 5, absent = Self::South)]
     R4,
     /// Steam controller right rear paddle 2.
+    #[wire(since = 5, absent = Self::South)]
     R5,
-    /// Steam controller logo button.
-    Steam,
-    /// Steam controller quick-access button.
-    QuickAccess,
     /// Nintendo Switch 2 C button.
+    #[wire(since = 5, absent = Self::South)]
     C,
     /// Nintendo Switch 2 left grip button.
+    #[wire(since = 5, absent = Self::South)]
     GL,
     /// Nintendo Switch 2 right grip button.
+    #[wire(since = 5, absent = Self::South)]
     GR,
 }
 

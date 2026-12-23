@@ -157,8 +157,6 @@ static ART: &[Art] = art![
     Steam L5 "st_l5",
     Steam R4 "st_r4",
     Steam R5 "st_r5",
-    Steam Steam "st_home",
-    Steam QuickAccess "st_quick_access",
 ];
 
 /// Which glyph shows an action, and where its picture comes from: the provider the engine's
@@ -392,18 +390,19 @@ fn printed(button: Button, style: GlyphStyle) -> &'static str {
     match style {
         GlyphStyle::PlayStation => [
             "×", "○", "□", "△", "L1", "R1", "L2", "R2", "Create", "Options", "L3", "R3", "↑", "↓",
-            "←", "→",
+            "←", "→", "L4", "L5", "R4", "R5", "C", "GL", "GR",
         ][i],
         GlyphStyle::Nintendo => [
             "B", "A", "Y", "X", "L", "R", "ZL", "ZR", "−", "+", "LS", "RS", "↑", "↓", "←", "→",
+            "L4", "L5", "R4", "R5", "C", "GL", "GR",
         ][i],
         GlyphStyle::Steam => [
             "A", "B", "X", "Y", "L1", "R1", "L2", "R2", "View", "Menu", "L3", "R3", "↑", "↓", "←",
-            "→",
+            "→", "L4", "L5", "R4", "R5", "C", "GL", "GR",
         ][i],
         GlyphStyle::Xbox | GlyphStyle::Auto => [
             "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "View", "Menu", "LS", "RS", "↑", "↓", "←",
-            "→",
+            "→", "L4", "L5", "R4", "R5", "C", "GL", "GR",
         ][i],
     }
 }
@@ -743,10 +742,16 @@ mod tests {
             (GlyphStyle::Nintendo, "nx_"),
             (GlyphStyle::Steam, "st_"),
         ] {
-            for button in Button::ALL {
+            for button in Button::ALL.iter().copied().take(16) {
                 let name = file(button, style).unwrap_or_else(|| panic!("{button:?}"));
                 assert!(name.starts_with(prefix), "{name}");
             }
+        }
+        for button in [Button::C, Button::GL, Button::GR] {
+            assert!(file(button, GlyphStyle::Nintendo).is_some());
+        }
+        for button in [Button::L4, Button::L5, Button::R4, Button::R5] {
+            assert!(file(button, GlyphStyle::Steam).is_some());
         }
     }
 

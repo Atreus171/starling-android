@@ -6,14 +6,20 @@
 use horizon_client::gamepad::{Button, PadState};
 use sdl3::event::Event;
 use sdl3::gamepad::{Axis, Button as SdlButton, Gamepad};
-use std::cell::RefCell;
+use sdl3::joystick::JoystickId;
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
 struct SteamSdl {
     _sdl: sdl3::Sdl,
     events: sdl3::EventPump,
     gamepad: sdl3::GamepadSubsystem,
-    pad: Option<Gamepad>,
-    target: Option<(Option<u16>, Option<u16>)>,
+    pads: HashMap<gilrs::GamepadId, (JoystickId, Gamepad)>,
+    targets: HashMap<gilrs::GamepadId, (Option<u16>, Option<u16>)>,
+    unmatched: HashSet<gilrs::GamepadId>,
     scan_pending: bool,
 }
 
@@ -34,55 +40,79 @@ impl SteamSdl {
             _sdl: sdl,
             events,
             gamepad,
-            pad: None,
-            target: None,
+            pads: HashMap::new(),
+            targets: HashMap::new(),
+            unmatched: HashSet::new(),
             scan_pending: true,
         })
     }
 
-    fn find_pad(&mut self, vendor: Option<u16>, product: Option<u16>) {
-        if self.pad.as_ref().is_some_and(Gamepad::connected)
-            && self.target == Some((vendor, product))
+    fn find_pad(&mut self, id: gilrs::GamepadId, vendor: Option<u16>, product: Option<u16>) {
+        if self
+            .pads
+            .get(&id)
+            .is_some_and(|(_, pad)| pad.connected() && pad.vendor_id() == vendor
+                && (product.is_none() || pad.product_id() == product))
         {
+            self.scan_pending = false;
             return;
         }
-        self.pad = None;
-        self.target = Some((vendor, product));
+        self.pads.remove(&id);
+        self.unmatched.remove(&id);
         self.scan_pending = false;
-        self.pad = self
+        let occupied: Vec<_> = self.pads.values().map(|(id, _)| *id).collect();
+        let Some(sdl_id) = self
             .gamepad
             .gamepads()
             .ok()
             .into_iter()
             .flatten()
-            .find(|&id| {
-                self.gamepad.vendor_for_id(id) == vendor
-                    && (product.is_none() || self.gamepad.product_for_id(id) == product)
+            .find(|&sdl_id| {
+                !occupied.contains(&sdl_id)
+                    && self.gamepad.vendor_for_id(sdl_id) == vendor
+                    && (product.is_none() || self.gamepad.product_for_id(sdl_id) == product)
             })
-            .and_then(|id| self.gamepad.open(id).ok());
+        else {
+            self.unmatched.insert(id);
+            return;
+        };
+        if let Ok(pad) = self.gamepad.open(sdl_id) {
+            self.pads.insert(id, (sdl_id, pad));
+        } else {
+            self.unmatched.insert(id);
+        }
     }
 
     /// Reads the Steam pad matching the gilrs device, returning its complete
     /// digital/analog state and its display name.
     fn state_for(
         &mut self,
+        id: gilrs::GamepadId,
         vendor: Option<u16>,
         product: Option<u16>,
     ) -> Option<(PadState, String)> {
         self.gamepad.update();
+        let target = (vendor, product);
+        if self.targets.insert(id, target) != Some(target) {
+            self.unmatched.remove(&id);
+            self.scan_pending = true;
+        }
         let added = self.events.poll_iter().any(|event| {
             matches!(event, Event::GamepadAdded { .. } | Event::GamepadRemoved { .. })
         });
         if added {
             self.scan_pending = true;
+            self.unmatched.clear();
         }
-        if self.target != Some((vendor, product)) {
-            self.scan_pending = true;
+        let mapped = self.pads.get(&id).is_some_and(|(_, pad)| {
+            pad.connected()
+                && pad.vendor_id() == vendor
+                && (product.is_none() || pad.product_id() == product)
+        });
+        if self.scan_pending || (!mapped && !self.unmatched.contains(&id)) {
+            self.find_pad(id, vendor, product);
         }
-        if self.scan_pending {
-            self.find_pad(vendor, product);
-        }
-        let pad = self.pad.as_ref()?;
+        let (_, pad) = self.pads.get(&id)?;
         if vendor != pad.vendor_id() || product.is_some() && product != pad.product_id() {
             return None;
         }
@@ -102,8 +132,6 @@ impl SteamSdl {
         button(SdlButton::DPadDown, Button::DPadDown);
         button(SdlButton::DPadLeft, Button::DPadLeft);
         button(SdlButton::DPadRight, Button::DPadRight);
-        button(SdlButton::Guide, Button::Steam);
-        button(SdlButton::Misc1, Button::QuickAccess);
         if is_switch_2(pad.vendor_id(), pad.product_id()) {
             button(SdlButton::Misc2, Button::C);
             button(SdlButton::LeftPaddle1, Button::GL);
@@ -128,16 +156,27 @@ impl SteamSdl {
 }
 
 thread_local! {
-    static READER: RefCell<Option<SteamSdl>> = const { RefCell::new(None) };
+    static READER: RefCell<(Option<SteamSdl>, Option<Instant>)> =
+        const { RefCell::new((None, None)) };
 }
 
-pub(super) fn state_for(vendor: Option<u16>, product: Option<u16>) -> Option<(PadState, String)> {
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+pub(super) fn state_for(
+    id: gilrs::GamepadId,
+    vendor: Option<u16>,
+    product: Option<u16>,
+) -> Option<(PadState, String)> {
     READER.with(|reader| {
-        let mut reader = reader.borrow_mut();
+        let (reader, failed_at) = &mut *reader.borrow_mut();
         if reader.is_none() && (is_steam_physical(vendor, product) || is_switch_2(vendor, product)) {
+            if failed_at.is_some_and(|at| at.elapsed() < RETRY_DELAY) {
+                return None;
+            }
             *reader = SteamSdl::open();
+            *failed_at = reader.is_none().then(Instant::now);
         }
-        reader.as_mut().and_then(|reader| reader.state_for(vendor, product))
+        reader.as_mut().and_then(|reader| reader.state_for(id, vendor, product))
     })
 }
 

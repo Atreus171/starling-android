@@ -248,8 +248,6 @@ fn gilrs_button(button: Button) -> gilrs::Button {
         | Button::L5
         | Button::R4
         | Button::R5
-        | Button::Steam
-        | Button::QuickAccess
         | Button::C
         | Button::GL
         | Button::GR => G::Unknown,
@@ -509,7 +507,7 @@ impl Pads {
                 && let Some(cur) = self.devices.active
                 && joycon_pair::same_pair(cur, id, gilrs)
             {
-                let state = state_for_pad(gilrs, cur);
+                let state = state_for_id(gilrs, cur);
                 keep_peaks(&mut self.peaks, [state.left, state.right]);
             }
             match event {
@@ -583,7 +581,8 @@ impl Pads {
                 self.seen = gamepad::Seen::broken();
             }
             if moves(&event) {
-                self.seen.see(&state_for_pad(gilrs, cur));
+                // `gilrs` events are the history; SDL is sampled only for the final state.
+                self.seen.see(&state_for_id(gilrs, cur));
             }
         }
         // A pad gilrs lists but never feeds events to is read through the registered
@@ -680,7 +679,8 @@ impl Pads {
             .unwrap_or(xbox::Target::ANY);
         if (steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id())
             || steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id()))
-            && let Some((state, _)) = steam_sdl::state_for(pad.vendor_id(), pad.product_id())
+            && let Some(id) = self.devices.active
+            && let Some((state, _)) = steam_sdl::state_for(id, pad.vendor_id(), pad.product_id())
         {
             return state;
         }
@@ -801,7 +801,7 @@ fn state_for_pad(gilrs: &gilrs::Gilrs, id: PadId) -> PadState {
     let pad = gilrs.gamepad(id);
     if (steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id())
         || steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id()))
-        && let Some((state, _)) = steam_sdl::state_for(pad.vendor_id(), pad.product_id())
+        && let Some((state, _)) = steam_sdl::state_for(id, pad.vendor_id(), pad.product_id())
     {
         return state;
     }

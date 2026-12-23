@@ -185,8 +185,6 @@ controller_buttons!(
     L5,
     R4,
     R5,
-    Steam,
-    QuickAccess,
     C,
     GL,
     GR,

@@ -41,14 +41,12 @@ pub enum Button {
     L5,
     R4,
     R5,
-    Steam,
-    QuickAccess,
     C,
     GL,
     GR,
 }
 impl Button {
-    pub const ALL: [Button; 25] = [
+    pub const ALL: [Button; 23] = [
         Button::South,
         Button::East,
         Button::West,
@@ -69,8 +67,6 @@ impl Button {
         Button::L5,
         Button::R4,
         Button::R5,
-        Button::Steam,
-        Button::QuickAccess,
         Button::C,
         Button::GL,
         Button::GR,
@@ -98,8 +94,6 @@ impl Button {
             Button::L5 => "l5",
             Button::R4 => "r4",
             Button::R5 => "r5",
-            Button::Steam => "steam",
-            Button::QuickAccess => "quick_access",
             Button::C => "c",
             Button::GL => "gl",
             Button::GR => "gr",

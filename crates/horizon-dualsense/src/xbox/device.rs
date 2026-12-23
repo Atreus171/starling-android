@@ -595,10 +595,10 @@ impl Link {
     pub fn retarget(&mut self, target: Target) {
         if crate::output_allowed() {
             let old = std::mem::replace(self, Link::closed());
-            *self = Link::spawn(move |open, rx| {
-                drop(old);
-                Writer::new(open, target).run(rx);
-            });
+            match Link::spawn_retarget(old, target) {
+                Ok(link) => *self = link,
+                Err(old) => *self = old,
+            }
         }
     }
 
@@ -619,6 +619,38 @@ impl Link {
             tx: Some(tx),
             open,
             thread,
+        }
+    }
+
+    /// Spawn a replacement while keeping the old link on the caller until the new thread exists.
+    /// This prevents a failed thread creation from dropping and joining the old writer here.
+    #[cfg(not(target_os = "ios"))]
+    fn spawn_retarget(old: Link, target: Target) -> std::result::Result<Link, Link> {
+        let (handoff, receive) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::channel();
+        let open = Arc::new(AtomicU8::new(0));
+        let shown = open.clone();
+        let thread = match std::thread::Builder::new()
+            .name("xbox".into())
+            .spawn(move || {
+                if let Ok(old) = receive.recv() {
+                    drop(old);
+                }
+                Writer::new(shown, target).run(rx);
+            }) {
+            Ok(thread) => thread,
+            Err(error) => {
+                log::warn!("Horizon: Xbox output: {error}");
+                return Err(old);
+            }
+        };
+        match handoff.send(old) {
+            Ok(()) => Ok(Link {
+                tx: Some(tx),
+                open,
+                thread: Some(thread),
+            }),
+            Err(old) => Err(old.0),
         }
     }
 

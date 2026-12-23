@@ -121,7 +121,7 @@ protocol! {
 /// mod's own (`horizon-mod-wasm`'s `calls`), so a wrong mark refuses a mod instead of misreading it.
 // hidden: transport plumbing used by the Wire derive.
 #[doc(hidden)]
-pub const REVISION: u32 = 4;
+pub const REVISION: u32 = 5;
 
 /// [`INIT`]'s input.
 // hidden: transport plumbing used by generated boundary code.
