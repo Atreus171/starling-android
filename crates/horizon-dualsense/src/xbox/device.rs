@@ -19,7 +19,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 #[cfg(not(target_os = "ios"))]
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 #[cfg(not(target_os = "ios"))]
@@ -586,12 +586,33 @@ impl Link {
         if !crate::output_allowed() {
             return Link::closed();
         }
+        Link::spawn(move |open, rx| Writer::new(open, target).run(rx))
+    }
+
+    /// Retarget without joining the old writer on the caller (render) thread. The replacement
+    /// writer owns the handoff: it waits for the old writer to stop before scanning the target.
+    #[cfg(not(target_os = "ios"))]
+    pub fn retarget(&mut self, target: Target) {
+        if crate::output_allowed() {
+            let old = std::mem::replace(self, Link::closed());
+            *self = Link::spawn(move |open, rx| {
+                drop(old);
+                Writer::new(open, target).run(rx);
+            });
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn retarget(&mut self, _target: Target) {}
+
+    #[cfg(not(target_os = "ios"))]
+    fn spawn(writer: impl FnOnce(Arc<AtomicU8>, Receiver<Message>) + Send + 'static) -> Link {
         let (tx, rx) = mpsc::channel();
         let open = Arc::new(AtomicU8::new(0));
         let shown = open.clone();
         let thread = std::thread::Builder::new()
             .name("xbox".into())
-            .spawn(move || Writer::new(shown, target).run(rx))
+            .spawn(move || writer(shown, rx))
             .map_err(|e| log::warn!("Horizon: Xbox output: {e}"))
             .ok();
         Link {

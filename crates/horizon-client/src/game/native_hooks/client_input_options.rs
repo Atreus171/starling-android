@@ -152,6 +152,15 @@ macro_rules! controller_buttons {
         fn api_button(button: Button) -> ControllerButton {
             match button {
                 $(Button::$button => ControllerButton::$button,)+
+                Button::L4
+                | Button::L5
+                | Button::R4
+                | Button::R5
+                | Button::Steam
+                | Button::QuickAccess
+                | Button::C
+                | Button::GL
+                | Button::GR => ControllerButton::South,
             }
         }
 

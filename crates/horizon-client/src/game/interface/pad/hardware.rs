@@ -17,6 +17,7 @@ mod face_buttons;
 mod hid_layout;
 mod joycon_pair;
 mod sdl_row;
+mod steam_sdl;
 mod trigger_effects;
 mod triggers;
 
@@ -242,6 +243,16 @@ fn gilrs_button(button: Button) -> gilrs::Button {
         Button::DPadDown => G::DPadDown,
         Button::DPadLeft => G::DPadLeft,
         Button::DPadRight => G::DPadRight,
+        // SDL3 exposes Steam/Switch-specific buttons; gilrs has no portable equivalents.
+        Button::L4
+        | Button::L5
+        | Button::R4
+        | Button::R5
+        | Button::Steam
+        | Button::QuickAccess
+        | Button::C
+        | Button::GL
+        | Button::GR => G::Unknown,
     }
 }
 
@@ -667,6 +678,12 @@ impl Pads {
             .active
             .and_then(|id| xbox_target(gilrs, id))
             .unwrap_or(xbox::Target::ANY);
+        if (pad.vendor_id() == Some(0x28de)
+            || steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id()))
+            && let Some((state, _)) = steam_sdl::state_for(pad.vendor_id(), pad.product_id())
+        {
+            return state;
+        }
         self.devices
             .active
             .map_or_else(PadState::default, |id| state_for_id(gilrs, id))
@@ -881,7 +898,8 @@ impl PadRouter {
             Some(index) => {
                 let entry = &mut self.xbox[index];
                 if entry.1 != target {
-                    *entry = (id, target, xbox::Link::start(target), Instant::now(), 0);
+                    entry.2.retarget(target);
+                    (entry.1, entry.3, entry.4) = (target, Instant::now(), 0);
                     self.lights.retain(|(pad, _)| *pad != id);
                 } else if entry.2.open().is_some() {
                     // A recovered link gets a fresh retry budget if it disappears again.

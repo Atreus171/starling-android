@@ -134,6 +134,9 @@ static ART: &[Art] = art![
     Nintendo DPadDown "nx_down",
     Nintendo DPadLeft "nx_left",
     Nintendo DPadRight "nx_right",
+    Nintendo C "nx_c",
+    Nintendo GL "nx_gl",
+    Nintendo GR "nx_gr",
     Steam South "st_a",
     Steam East "st_b",
     Steam West "st_x",
@@ -150,6 +153,12 @@ static ART: &[Art] = art![
     Steam DPadDown "st_down",
     Steam DPadLeft "st_left",
     Steam DPadRight "st_right",
+    Steam L4 "st_l4",
+    Steam L5 "st_l5",
+    Steam R4 "st_r4",
+    Steam R5 "st_r5",
+    Steam Steam "st_home",
+    Steam QuickAccess "st_quick_access",
 ];
 
 /// Which glyph shows an action, and where its picture comes from: the provider the engine's
