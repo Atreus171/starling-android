@@ -20,13 +20,18 @@ struct SteamSdl {
     pads: HashMap<gilrs::GamepadId, (JoystickId, Gamepad, Option<Joystick>)>,
     targets: HashMap<gilrs::GamepadId, (Option<u16>, Option<u16>)>,
     unmatched: HashSet<gilrs::GamepadId>,
+    reported: HashSet<gilrs::GamepadId>,
     solo: Option<(JoystickId, Gamepad, Option<Joystick>)>,
     scan_pending: bool,
+    last_retry: Instant,
 }
 
-const SDL_EXTRA_MAPPINGS: [&str; 2] = [
+const SDL_EXTRA_MAPPINGS: [&str; 3] = [
     "03000000de2800000213000000000000,Steam Controller,a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,paddle1:b12,paddle2:b13,paddle3:b14,paddle4:b15,misc1:b11,misc2:b16,touchpad:b17,misc3:b19,misc4:b18,misc5:b21,misc6:b20,platform:Windows,",
     "03000000de2800000313000000000000,Steam Controller,a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,paddle1:b12,paddle2:b13,paddle3:b14,paddle4:b15,misc1:b11,misc2:b16,touchpad:b17,misc3:b19,misc4:b18,misc5:b21,misc6:b20,platform:Windows,",
+    // SDL 3.4.22's HIDAPI Steam Deck mapping. The GUID includes the HIDAPI
+    // driver marker; these indices must not be applied to generic HID input.
+    "03000000de2800000512000000016800,Steam Deck Controller,a:b0,b:b1,back:b4,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b5,leftshoulder:b9,leftstick:b7,lefttrigger:a4,leftx:a0,lefty:a1,misc1:b11,paddle1:b12,paddle2:b13,paddle3:b14,paddle4:b15,touchpad:b17,misc2:b16,misc3:b19,misc4:b18,rightshoulder:b10,rightstick:b8,righttrigger:a5,rightx:a2,righty:a3,start:b6,x:b2,y:b3,",
 ];
 
 pub(super) fn is_steam_physical(vendor: Option<u16>, product: Option<u16>) -> bool {
@@ -39,6 +44,8 @@ pub(super) fn is_switch_2(vendor: Option<u16>, product: Option<u16>) -> bool {
 
 impl SteamSdl {
     fn open() -> Option<Self> {
+        sdl3::hint::set("SDL_JOYSTICK_HIDAPI_STEAMDECK", "1");
+        sdl3::hint::set("SDL_JOYSTICK_HIDAPI_SWITCH2", "1");
         let sdl = sdl3::init().ok()?;
         let events = sdl.event_pump().ok()?;
         let gamepad = sdl.gamepad().ok()?;
@@ -52,8 +59,10 @@ impl SteamSdl {
             pads: HashMap::new(),
             targets: HashMap::new(),
             unmatched: HashSet::new(),
+            reported: HashSet::new(),
             solo: None,
             scan_pending: true,
+            last_retry: Instant::now(),
         })
     }
 
@@ -70,6 +79,7 @@ impl SteamSdl {
         self.pads.remove(&id);
         self.unmatched.remove(&id);
         self.scan_pending = false;
+        self.pads.retain(|_, (_, pad, _)| pad.connected());
         let occupied: Vec<_> = self.pads.values().map(|(id, _, _)| *id).collect();
         let Some(sdl_id) = self
             .gamepad
@@ -83,17 +93,32 @@ impl SteamSdl {
                     && (product.is_none() || self.gamepad.product_for_id(sdl_id) == product)
             })
         else {
+            if self.reported.insert(id) {
+                log::warn!(
+                    "SDL controller not found for gilrs device {vendor:04x?}:{product:04x?}; using gilrs until SDL finds it"
+                );
+            }
             self.unmatched.insert(id);
             return;
         };
         if let Ok(pad) = self.gamepad.open(sdl_id) {
+            self.reported.remove(&id);
             let raw = self
                 ._sdl
                 .joystick()
                 .ok()
                 .and_then(|joysticks| joysticks.open(sdl_id).ok());
+            log::info!(
+                "SDL controller opened: {} ({vendor:04x?}:{product:04x?}); raw joystick {}; mapping: {}",
+                pad.name().unwrap_or_else(|| "unknown".into()),
+                if raw.is_some() { "available" } else { "unavailable" },
+                pad.mapping().unwrap_or_else(|| "unavailable".into())
+            );
             self.pads.insert(id, (sdl_id, pad, raw));
         } else {
+            if self.reported.insert(id) {
+                log::warn!("SDL could not open controller {vendor:04x?}:{product:04x?}");
+            }
             self.unmatched.insert(id);
         }
     }
@@ -110,14 +135,20 @@ impl SteamSdl {
         let target = (vendor, product);
         if self.targets.insert(id, target) != Some(target) {
             self.unmatched.remove(&id);
+            self.reported.remove(&id);
             self.scan_pending = true;
         }
-        let added = self.events.poll_iter().any(|event| {
-            matches!(event, Event::GamepadAdded { .. } | Event::GamepadRemoved { .. })
-        });
+        let mut added = false;
+        for event in self.events.poll_iter() {
+            added |= matches!(event, Event::GamepadAdded { .. } | Event::GamepadRemoved { .. });
+        }
         if added {
             self.scan_pending = true;
             self.unmatched.clear();
+        }
+        if !self.unmatched.is_empty() && self.last_retry.elapsed() >= RETRY_DELAY {
+            self.unmatched.clear();
+            self.last_retry = Instant::now();
         }
         let mapped = self.pads.get(&id).is_some_and(|(_, pad, _)| {
             pad.connected()
@@ -207,13 +238,19 @@ fn sample(pad: &Gamepad, raw: Option<&Joystick>) -> (PadState, String) {
     button(SdlButton::DPadLeft, Button::DPadLeft);
     button(SdlButton::DPadRight, Button::DPadRight);
     if is_switch_2(pad.vendor_id(), pad.product_id()) {
-        // SDL's Switch 2 HID driver reports these three controls as raw
-        // joystick buttons 12, 13 and 14. Do not replace the normal gamepad
-        // mapping: the raw read is only for the Switch-specific controls.
-        if let Some(raw) = raw {
-            state.set(Button::C, raw.button(12).unwrap_or(false));
-            state.set(Button::GR, raw.button(13).unwrap_or(false));
-            state.set(Button::GL, raw.button(14).unwrap_or(false));
+        // Only SDL's 15-button HIDAPI layout uses 12..14 for these.
+        // On the 21-button generic interface those include L and ZL.
+        for (sdl, horizon, index) in [
+            (SdlButton::Misc2, Button::C, 12),
+            (SdlButton::RightPaddle1, Button::GR, 13),
+            (SdlButton::LeftPaddle1, Button::GL, 14),
+        ] {
+            let down = if pad.has_button(sdl) {
+                pad.button(sdl)
+            } else {
+                raw.is_some_and(|j| j.num_buttons() == 15 && j.button(index).unwrap_or(false))
+            };
+            state.set(horizon, down);
         }
     } else {
         button(SdlButton::LeftPaddle1, Button::L4);

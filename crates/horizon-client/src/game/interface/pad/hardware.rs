@@ -307,6 +307,9 @@ fn xbox_target(gilrs: &gilrs::Gilrs, id: PadId) -> Option<xbox::Target> {
 /// Ultimate 2's Linux/BT rows put the right stick on a2/a3 — without them
 /// look never moves (#4343).
 const EXTRA_SDL_MAPPINGS: &str = concat!(
+    // Windows RawGameController, not the SDL HIDAPI joystick. WGI's default
+    // b0 is West and a5 is camera Y; here they are A and the right trigger.
+    "03000000de2800000512000000000000,Steam Deck,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,leftstick:b8,rightstick:b9,guide:b10,dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a4,righttrigger:a5,platform:Windows,\n",
     // These rows mirror SDL's own Triton mappings. In particular,
     // Back is b4 (not b14); b14 is Triton's fourth paddle.
     "03000000de2800000213000000000000,Steam Controller,a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,paddle1:b12,paddle2:b13,paddle3:b14,paddle4:b15,misc1:b11,misc2:b16,touchpad:b17,misc3:b19,misc4:b18,misc5:b21,misc6:b20,platform:Windows,\n",
@@ -723,16 +726,9 @@ impl Pads {
             .active
             .and_then(|id| xbox_target(gilrs, id))
             .unwrap_or(xbox::Target::ANY);
-        if (steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id())
-            || steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id()))
-            && let Some(id) = self.devices.active
-            && let Some((state, _)) = steam_sdl::state_for(id, pad.vendor_id(), pad.product_id())
-        {
-            return state;
-        }
         self.devices
             .active
-            .map_or_else(PadState::default, |id| state_for_id(gilrs, id))
+            .map_or_else(PadState::default, |id| state_for_pad(gilrs, id))
     }
 }
 
@@ -852,10 +848,37 @@ fn state_for_pad(gilrs: &gilrs::Gilrs, id: PadId) -> PadState {
 
 fn special_state(gilrs: &gilrs::Gilrs, id: PadId) -> Option<(PadState, String)> {
     let pad = gilrs.connected_gamepad(id)?;
-    (steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id())
-        || steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id()))
-        .then(|| steam_sdl::state_for(id, pad.vendor_id(), pad.product_id()))
-        .flatten()
+    let switch = steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id());
+    if !switch && !steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id()) {
+        return None;
+    }
+    let (mut state, name) = steam_sdl::state_for(id, pad.vendor_id(), pad.product_id())?;
+    if switch && cfg!(windows) && pad.mapping_source() == gilrs::MappingSource::SdlMappings {
+        // WGI and HIDAPI number the extra buttons differently. Keep the
+        // working WGI layout and supplement only the three Pro buttons.
+        let mut common = state_of(&pad);
+        for b in [Button::C, Button::GL, Button::GR] {
+            common.set(b, common.held(b) || state.held(b));
+        }
+        state = common;
+    }
+    Some((state, name))
+}
+
+// gilrs 0.11 maps misc2 and all paddles to Unknown. Its Windows WGI
+// backend still stores each physical button under its own zero-based code.
+#[cfg(windows)]
+fn wgi_extra(pad: &gilrs::Gamepad, code: gilrs::ev::Code) -> Option<Button> {
+    match (pad.vendor_id()?, pad.product_id()?, code.into_u32()) {
+        (0x057e, 0x2069, 20) => Some(Button::C),
+        (0x057e, 0x2069, 18) => Some(Button::GR),
+        (0x057e, 0x2069, 19) => Some(Button::GL),
+        (0x28de, 0x1205, 12) => Some(Button::R4),
+        (0x28de, 0x1205, 13) => Some(Button::L4),
+        (0x28de, 0x1205, 14) => Some(Button::R5),
+        (0x28de, 0x1205, 15) => Some(Button::L5),
+        _ => None,
+    }
 }
 
 fn meaningful_input(state: PadState) -> bool {
@@ -882,6 +905,14 @@ fn state_of(pad: &gilrs::Gamepad) -> PadState {
     }
     [state.left, state.right] = sticks_of(pad);
     state.triggers = triggers::triggers(pad);
+    #[cfg(windows)]
+    if matches!((pad.vendor_id(), pad.product_id()), (Some(0x057e), Some(0x2069)) | (Some(0x28de), Some(0x1205))) {
+        for (code, data) in pad.state().buttons() {
+            if let Some(button) = wgi_extra(pad, code) {
+                state.set(button, data.is_pressed());
+            }
+        }
+    }
     state
 }
 
@@ -1215,7 +1246,15 @@ impl PadRouter {
                 log_first_input(&mut self.heard, id, &gilrs.gamepad(id));
             }
             match event {
-                gilrs::EventType::ButtonPressed(pressed, _) => {
+                gilrs::EventType::ButtonPressed(pressed, _code) => {
+                    #[cfg(windows)]
+                    if let Some(button) = wgi_extra(&gilrs.gamepad(id), _code) {
+                        events.push(PadEvent::Press(id, button));
+                        continue;
+                    }
+                    if pressed == gilrs::Button::Unknown {
+                        continue;
+                    }
                     let crossed = face_buttons::crossed(&gilrs.gamepad(id));
                     if let Some(button) = Button::ALL
                         .into_iter()
