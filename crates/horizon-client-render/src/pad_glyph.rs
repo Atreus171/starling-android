@@ -769,11 +769,34 @@ mod tests {
                 assert!(name.starts_with(prefix), "{name}");
             }
         }
-        for button in [Button::C, Button::GL, Button::GR] {
-            assert!(file(button, GlyphStyle::Nintendo).is_some());
-        }
-        for button in [Button::L4, Button::L5, Button::R4, Button::R5] {
-            assert!(file(button, GlyphStyle::Steam).is_some());
+    }
+
+    #[test]
+    fn family_specific_buttons_keep_their_print_when_art_is_unavailable() {
+        let atlas = atlas();
+        for (button, family, label) in [
+            (Button::C, GlyphStyle::Nintendo, "C"),
+            (Button::GL, GlyphStyle::Nintendo, "GL"),
+            (Button::GR, GlyphStyle::Nintendo, "GR"),
+            (Button::L4, GlyphStyle::Steam, "L4"),
+            (Button::L5, GlyphStyle::Steam, "L5"),
+            (Button::R4, GlyphStyle::Steam, "R4"),
+            (Button::R5, GlyphStyle::Steam, "R5"),
+        ] {
+            assert!(file(button, family).is_some());
+            for style in [
+                GlyphStyle::Xbox,
+                GlyphStyle::PlayStation,
+                GlyphStyle::Nintendo,
+                GlyphStyle::Steam,
+            ] {
+                if style != family {
+                    let glyph = Glyph::physical(button, style);
+                    assert_eq!(art(&atlas, glyph), None);
+                    assert_eq!(glyph.text(), label);
+                    assert_eq!(width(&atlas, glyph), key_label_width(&atlas, label));
+                }
+            }
         }
     }
 
