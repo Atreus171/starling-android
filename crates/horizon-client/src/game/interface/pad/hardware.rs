@@ -254,13 +254,9 @@ fn gilrs_button(button: Button) -> gilrs::Button {
         Button::DPadLeft => G::DPadLeft,
         Button::DPadRight => G::DPadRight,
         // SDL3 exposes Steam/Switch-specific buttons; gilrs has no portable equivalents.
-        Button::L4
-        | Button::L5
-        | Button::R4
-        | Button::R5
-        | Button::C
-        | Button::GL
-        | Button::GR => G::Unknown,
+        Button::L4 | Button::L5 | Button::R4 | Button::R5 | Button::C | Button::GL | Button::GR => {
+            G::Unknown
+        }
     }
 }
 
@@ -529,8 +525,13 @@ impl Pads {
     /// Drain gilrs' events and read the active pad (opening gilrs the first time).
     pub(super) fn read(&mut self) -> PadState {
         self.start();
+        self.peaks = [[0.0; 2]; 2];
+        self.seen = gamepad::Seen::default();
+        steam_sdl::pump();
         let Some(gilrs) = self.devices.gilrs.as_mut() else {
-            if let Some((state, name, vendor, product)) = steam_sdl::state_any() {
+            if let Some((state, name, vendor, product)) =
+                steam_sdl::state_any(&mut self.seen, &mut self.peaks)
+            {
                 self.device = Some(Device {
                     name,
                     vendor: Some(vendor),
@@ -542,8 +543,6 @@ impl Pads {
             return PadState::default();
         };
         let active = self.devices.active;
-        self.peaks = [[0.0; 2]; 2];
-        self.seen = gamepad::Seen::default();
         while let Some(gilrs::Event { id, event, .. }) = gilrs.next_event() {
             use gilrs::EventType as E;
             // The furthest each stick of the active pad leant between the events, which a read
@@ -551,8 +550,9 @@ impl Pads {
             if matches!(event, E::AxisChanged(..))
                 && let Some(cur) = self.devices.active
                 && joycon_pair::same_pair(cur, id, gilrs)
+                && gilrs_history(gilrs, cur)
             {
-                let state = state_for_pad(gilrs, cur);
+                let state = state_for_id(gilrs, cur);
                 keep_peaks(&mut self.peaks, [state.left, state.right]);
             }
             match event {
@@ -575,6 +575,7 @@ impl Pads {
                     self.devices.shown_light = None;
                 }
                 E::Disconnected => {
+                    steam_sdl::forget(id);
                     log::info!("Controller disconnected: {}", describe(&gilrs.gamepad(id)));
                     self.devices.known.retain(|known| *known != id);
                     self.played.gone(id);
@@ -626,9 +627,8 @@ impl Pads {
                 // It took over from another pad.
                 self.seen = gamepad::Seen::broken();
             }
-            if moves(&event) {
-                // `gilrs` events are the history; SDL is sampled only for the final state.
-                self.seen.see(&state_for_pad(gilrs, cur));
+            if moves(&event) && gilrs_history(gilrs, cur) {
+                self.seen.see(&state_for_id(gilrs, cur));
             }
         }
         // SDL exposes Steam/Switch-specific buttons that may not produce a gilrs
@@ -641,11 +641,7 @@ impl Pads {
                 if meaningful_input(state) {
                     self.devices.active = Some(id);
                     self.seen = gamepad::Seen::broken();
-                    log_first_input(
-                        &mut self.devices.heard,
-                        id,
-                        &gilrs.gamepad(id),
-                    );
+                    log_first_input(&mut self.devices.heard, id, &gilrs.gamepad(id));
                     break;
                 }
             }
@@ -653,7 +649,8 @@ impl Pads {
         // A Steam/Switch controller may be visible to SDL HIDAPI but absent
         // from gilrs entirely. Keep solo input working in that case too.
         if self.devices.active.is_none()
-            && let Some((state, name, vendor, product)) = steam_sdl::state_any()
+            && let Some((state, name, vendor, product)) =
+                steam_sdl::state_any(&mut self.seen, &mut self.peaks)
         {
             self.device = Some(Device {
                 name,
@@ -661,7 +658,6 @@ impl Pads {
                 product: Some(product),
             });
             self.style = GlyphStyle::of_device(Some(vendor), Some(product));
-            self.seen = gamepad::Seen::default();
             return state;
         }
         // A pad gilrs lists but never feeds events to is read through the registered
@@ -757,9 +753,17 @@ impl Pads {
             .active
             .and_then(|id| xbox_target(gilrs, id))
             .unwrap_or(xbox::Target::ANY);
-        self.devices
-            .active
-            .map_or_else(PadState::default, |id| state_for_pad(gilrs, id))
+        let Some(id) = self.devices.active else {
+            return PadState::default();
+        };
+        let state = state_for_pad(gilrs, id);
+        steam_sdl::replay(
+            id,
+            &mut self.seen,
+            &mut self.peaks,
+            wgi_common(&pad).then(|| state_of(&pad)),
+        );
+        state
     }
 }
 
@@ -871,29 +875,35 @@ fn state_for_id(gilrs: &gilrs::Gilrs, id: PadId) -> PadState {
 
 /// Prefer SDL's physical Steam/Switch mapping wherever the pad is routed, including splitscreen.
 fn state_for_pad(gilrs: &gilrs::Gilrs, id: PadId) -> PadState {
-    if let Some((state, _)) = special_state(gilrs, id) {
+    if let Some(state) = special_state(gilrs, id) {
         return state;
     }
     state_for_id(gilrs, id)
 }
 
-fn special_state(gilrs: &gilrs::Gilrs, id: PadId) -> Option<(PadState, String)> {
+fn wgi_common(pad: &gilrs::Gamepad) -> bool {
+    cfg!(windows)
+        && steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id())
+        && pad.mapping_source() == gilrs::MappingSource::SdlMappings
+}
+
+fn gilrs_history(gilrs: &gilrs::Gilrs, id: PadId) -> bool {
+    !steam_sdl::mapped(id) || wgi_common(&gilrs.gamepad(id))
+}
+
+fn special_state(gilrs: &gilrs::Gilrs, id: PadId) -> Option<PadState> {
     let pad = gilrs.connected_gamepad(id)?;
     let switch = steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id());
     if !switch && !steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id()) {
         return None;
     }
-    let (mut state, name) = steam_sdl::state_for(id, pad.vendor_id(), pad.product_id())?;
-    if switch && cfg!(windows) && pad.mapping_source() == gilrs::MappingSource::SdlMappings {
+    let mut state = steam_sdl::state_for(id, pad.vendor_id(), pad.product_id())?;
+    if wgi_common(&pad) {
         // WGI and HIDAPI number the extra buttons differently. Keep the
         // working WGI layout and supplement only the three Pro buttons.
-        let mut common = state_of(&pad);
-        for b in [Button::C, Button::GL, Button::GR] {
-            common.set(b, common.held(b) || state.held(b));
-        }
-        state = common;
+        state = steam_sdl::with_extras(state_of(&pad), state);
     }
-    Some((state, name))
+    Some(state)
 }
 
 // gilrs 0.11 maps misc2 and all paddles to Unknown. Its Windows WGI
@@ -937,7 +947,10 @@ fn state_of(pad: &gilrs::Gamepad) -> PadState {
     [state.left, state.right] = sticks_of(pad);
     state.triggers = triggers::triggers(pad);
     #[cfg(windows)]
-    if matches!((pad.vendor_id(), pad.product_id()), (Some(0x057e), Some(0x2069)) | (Some(0x28de), Some(0x1205))) {
+    if matches!(
+        (pad.vendor_id(), pad.product_id()),
+        (Some(0x057e), Some(0x2069)) | (Some(0x28de), Some(0x1205))
+    ) {
         for (code, data) in pad.state().buttons() {
             if let Some(button) = wgi_extra(pad, code) {
                 state.set(button, data.is_pressed());
@@ -1267,20 +1280,18 @@ impl PadRouter {
         let mut events = Vec::new();
         self.peaks.clear();
         self.seen.clear();
+        steam_sdl::pump();
         while let Some(gilrs::Event { id, event, .. }) = gilrs.next_event() {
-            if matches!(event, gilrs::EventType::AxisChanged(..)) {
-                let sticks = special_state(gilrs, id)
-                    .map_or_else(|| sticks_of(&gilrs.gamepad(id)), |(state, _)| {
-                        [state.left, state.right]
-                    });
+            let use_gilrs = gilrs_history(gilrs, id);
+            if use_gilrs && matches!(event, gilrs::EventType::AxisChanged(..)) {
+                let sticks = sticks_of(&gilrs.gamepad(id));
                 match self.peaks.iter_mut().find(|(pad, _)| *pad == id) {
                     Some((_, peaks)) => keep_peaks(peaks, sticks),
                     None => self.peaks.push((id, sticks)),
                 }
             }
-            if moves(&event) {
-                let state = special_state(gilrs, id)
-                    .map_or_else(|| state_of(&gilrs.gamepad(id)), |(state, _)| state);
+            if use_gilrs && moves(&event) {
+                let state = state_of(&gilrs.gamepad(id));
                 seen_by(&mut self.seen, id).see(&state);
             }
             if touched(&event, &gilrs.gamepad(id)) {
@@ -1305,6 +1316,7 @@ impl PadRouter {
                     }
                 }
                 gilrs::EventType::Disconnected => {
+                    steam_sdl::forget(id);
                     log::info!("Controller disconnected: {}", describe(&gilrs.gamepad(id)));
                     // Its own output goes with it: a link on the old one buzzes nothing.
                     self.xbox.retain(|(pad, ..)| *pad != id);
@@ -1323,6 +1335,20 @@ impl PadRouter {
                     events.push(PadEvent::Back(id));
                 }
                 _ => {}
+            }
+        }
+        for (id, pad) in gilrs.gamepads() {
+            if steam_sdl::mapped(id) {
+                let mut peaks = [[0.0; 2]; 2];
+                steam_sdl::replay(
+                    id,
+                    seen_by(&mut self.seen, id),
+                    &mut peaks,
+                    wgi_common(&pad).then(|| state_of(&pad)),
+                );
+                if !wgi_common(&pad) {
+                    self.peaks.push((id, peaks));
+                }
             }
         }
         events
