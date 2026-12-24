@@ -128,10 +128,16 @@ class PublishedModsTests(unittest.TestCase):
             return 0, "", ""
 
         self.assertEqual(self.run_main(check)[0], 0)
-        api = {"path": f"{self.work}/root/crates/horizon-mod-api"}
-        self.assertEqual(seen["library"]["dependencies"], {"horizon-mod-api": api})
-        self.assertEqual(seen["user"]["dependencies"],
-                         {"horizon-mod-api": api, "library": {"path": "../library", "package": "mod-library"}})
+        api_path = self.work / "root" / "crates" / "horizon-mod-api"
+        for mod, other_dependencies in (
+            ("library", {}),
+            ("user", {"library": {"path": "../library", "package": "mod-library"}}),
+        ):
+            dependencies = dict(seen[mod]["dependencies"])
+            api = dependencies.pop("horizon-mod-api")
+            self.assertEqual(set(api), {"path"})
+            self.assertEqual(Path(api["path"]), api_path)
+            self.assertEqual(dependencies, other_dependencies)
         self.assertNotIn("workspace", seen["user"])
 
     def test_a_changed_package_is_refused(self):
@@ -139,6 +145,25 @@ class PublishedModsTests(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(b"other")), \
                 self.assertRaisesRegex(SystemExit, "not the file"):
             published_mods.download(mod, self.packages)
+
+    def test_prepared_manifest_keeps_the_tables_around_a_standalone_workspace(self):
+        manifest = self.work / "Cargo.toml"
+        manifest.write_text(
+            '[package]\nname = "standalone"\nversion = "1.0.0"\n'
+            '[dependencies]\n'
+            '[workspace] # This mod originally shipped as its own workspace.\n'
+            'exclude = [\n    "notes",\n]\n'
+            '[workspace.metadata]\nsource = "published"\n'
+            '[features]\ndefault = []\n',
+            encoding="utf-8",
+        )
+
+        published_mods.prepare(manifest, self.work, [])
+
+        prepared = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        self.assertNotIn("workspace", prepared)
+        self.assertEqual(prepared["dependencies"], {})
+        self.assertEqual(prepared["features"], {"default": []})
 
     def test_the_download_step_replaces_a_changed_cached_package_and_compiles_nothing(self):
         self.publish("fine")

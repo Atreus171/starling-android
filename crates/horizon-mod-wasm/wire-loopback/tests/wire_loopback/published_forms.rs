@@ -94,7 +94,11 @@ mod c666da0ce8 {
         Screen {
             width: 176.0,
             height: 166.0,
-            slots: vec![slot(8.0, None), slot(26.0, Some("minecraft:container/slot/helmet")), slot(44.0, None)],
+            slots: vec![
+                slot(8.0, None),
+                slot(26.0, Some("minecraft:container/slot/helmet")),
+                slot(44.0, None),
+            ],
             inventory_y: 84.0,
             inventory_x: 8.0,
             armor_x: 1.0,
@@ -159,6 +163,27 @@ fn a_screen_an_older_mod_answers_keeps_its_icons_and_equipment_slots() {
     assert_eq!(beside, Some(extras()));
     let again: Option<c666da0ce8::Screen> = Reader::for_revision(&again, 3).take().unwrap();
     assert_eq!(again, sent);
+
+    // The screen's origin is a place like any other: only a mod of today can leave a slot out.
+    let mut corner = c666da0ce8::screen(None);
+    (corner.armor_x, corner.armor_y) = (0.0, 0.0);
+    let mut bytes = Writer::for_revision(3);
+    bytes.put(&Some(corner));
+    let bytes = bytes.into_bytes();
+    let (screen, beside) = published::answered_screen(|| -> Answer {
+        Reader::for_revision(&bytes, 3).take().unwrap()
+    });
+    let beside = beside.unwrap();
+    assert_eq!(
+        (beside.armor, beside.offhand),
+        (Some([0.0, 0.0]), Some([3.0, 4.0]))
+    );
+    let mut bytes = Writer::new();
+    bytes.put(&screen);
+    let bytes = bytes.into_bytes();
+    let (_, beside) =
+        published::answered_screen(|| -> Answer { Reader::new(&bytes).take().unwrap() });
+    assert_eq!(beside, None, "its registration says where the slots are");
 
     // A mod from before sends positions alone, so the menu's registration counts.
     let before = before::Screen {

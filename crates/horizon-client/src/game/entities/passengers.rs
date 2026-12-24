@@ -5,7 +5,7 @@
 use super::Game;
 #[path = "passengers/mob_seating.rs"]
 mod mob_seating;
-use horizon_client::mobs::{Species, happy_ghast, riders};
+use horizon_client::mobs::{Mob, Species, happy_ghast, riders};
 use horizon_core::{
     geometry::{Aabb, Vec3},
     random::{LegacyRandom, RandomSource},
@@ -365,11 +365,7 @@ impl Game<'_> {
         // there is nothing to freeze. Skip both maps entirely. Callers
         // probing the set with non-mob or off-level parent ids from saved
         // passenger trees never matched those either way.
-        let mounted = self
-            .mobs
-            .iter()
-            .filter(|m| m.extra.mount.is_some())
-            .count();
+        let mounted = self.mobs.iter().filter(|m| m.extra.mount.is_some()).count();
         if mounted == 0 {
             return Default::default();
         }
@@ -607,6 +603,18 @@ impl Game<'_> {
         }
     }
 
+    /// A vehicle that has already ticked can seat its riders after leaving the ticking area.
+    pub(in crate::game) fn mob_vehicle_is_lazy(
+        &self,
+        mob: &Mob,
+        lazy_passengers: &std::collections::HashSet<u32>,
+        entity_ticking: &impl Fn(i32, i32) -> bool,
+    ) -> bool {
+        !self.creatures.ticked.contains(&mob.id)
+            && (lazy_passengers.contains(&mob.id)
+                || !entity_ticking(mob.position.x.floor() as i32, mob.position.z.floor() as i32))
+    }
+
     /// `Entity.positionRider` for every mob passenger: in its boat, then on
     /// its mob. A server's client places them itself too, as the server sends
     /// no passenger's position.
@@ -696,10 +704,20 @@ impl Game<'_> {
         // stand is drawn between the two even while the level is frozen and
         // its vehicle is not. Those riding the local player are seated after
         // its move (`seat_own_stands`).
+        let entity_ticking = (self.remote.is_none() && !self.armor_stands.is_empty())
+            .then(|| self.entity_ticking_area());
         for i in 0..self.armor_stands.len() {
             let Some(vehicle) = self.armor_stands[i].vehicle else {
                 continue;
             };
+            // In `ServerLevel.tickPassenger`, a lazy mob vehicle does not seat its riders.
+            if let Some(ticking) = &entity_ticking
+                && index
+                    .get(&vehicle)
+                    .is_some_and(|&j| self.mob_vehicle_is_lazy(&self.mobs[j], &lazy, ticking))
+            {
+                continue;
+            }
             let Some(at) = self.passenger_riding_position(vehicle, me, own_seat, &index) else {
                 continue;
             };
@@ -1190,8 +1208,12 @@ mod lazy_passenger_tests {
             game.mobs.push(pig(game, 302, lazy_at, None));
             // Carriers in lazy chunks alone freeze nobody: only a mounted
             // mob's chain is ever consulted.
-            game.boats
-                .push(super::super::boats::Boat::new(311, "oak".into(), lazy_at, 0.0));
+            game.boats.push(super::super::boats::Boat::new(
+                311,
+                "oak".into(),
+                lazy_at,
+                0.0,
+            ));
             game.carts.push(super::super::minecarts::Minecart::new(
                 312,
                 super::super::minecarts::CartKind::Rideable,
@@ -1210,13 +1232,21 @@ mod lazy_passenger_tests {
             let ticking = Vec3::new(8.5, 64.0, 8.5);
             let lazy_at = Vec3::new(136.5, 64.0, 8.5);
             // Mob riding a mob riding a boat in a lazy chunk: both freeze.
-            game.boats
-                .push(super::super::boats::Boat::new(201, "oak".into(), lazy_at, 0.0));
+            game.boats.push(super::super::boats::Boat::new(
+                201,
+                "oak".into(),
+                lazy_at,
+                0.0,
+            ));
             game.mobs.push(pig(game, 202, ticking, Some(201)));
             game.mobs.push(pig(game, 203, ticking, Some(202)));
             // The same chain rooted on a ticking boat: neither freezes.
-            game.boats
-                .push(super::super::boats::Boat::new(211, "oak".into(), ticking, 0.0));
+            game.boats.push(super::super::boats::Boat::new(
+                211,
+                "oak".into(),
+                ticking,
+                0.0,
+            ));
             game.mobs.push(pig(game, 212, ticking, Some(211)));
             game.mobs.push(pig(game, 213, ticking, Some(212)));
             // A boat that ticked this tick seats its rider from the lazy side.
@@ -1242,6 +1272,41 @@ mod lazy_passenger_tests {
                 game.lazy_vehicle_passengers(&none_ticked),
                 std::collections::HashSet::from([202, 203, 233, 243])
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mounted_mob_that_ticked_seats_its_stand_outside_the_ticking_area() {
+        use horizon_client::entities::ArmorStand;
+
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            ticking_neighborhood(game);
+            let ticking = Vec3::new(8.5, 64.0, 8.5);
+            let lazy_at = Vec3::new(136.5, 64.0, 8.5);
+            game.boats.push(super::super::boats::Boat::new(
+                201,
+                "oak".into(),
+                ticking,
+                0.0,
+            ));
+            game.mobs.push(pig(game, 202, lazy_at, Some(201)));
+            game.armor_stands.push(ArmorStand::new(203, ticking, 0.0));
+            game.link_loaded_passenger(203, 202);
+
+            game.position_riders();
+            game.position_saved_passengers();
+            assert_eq!(game.armor_stands[0].position, ticking);
+
+            // Its rider tick already ran before it passed out of range.
+            game.creatures.ticked.insert(202);
+            let seat = Vec3::new(136.5, 64.0 + f64::from(0.86875_f32), 8.5);
+            game.position_riders();
+            assert_eq!(game.armor_stands[0].position, seat);
+
+            game.armor_stands[0].position = ticking;
+            game.position_saved_passengers();
+            assert_eq!(game.armor_stands[0].position, seat);
         });
     }
 }

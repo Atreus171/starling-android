@@ -53,6 +53,12 @@ pub(super) struct Bolt {
     /// the host, `Some(Some(conn))` for a guest.
     pub cause: Option<Option<u32>>,
 }
+fn bolt_instance(b: &Bolt) -> horizon_client::gfx::lightning::Bolt {
+    horizon_client::gfx::lightning::Bolt {
+        at: b.at,
+        seed: b.seed,
+    }
+}
 /// The box `LightningBolt.tick` collects the `LightningStrikeTrigger` bystanders from: 15 blocks
 /// around the bolt, 15 down and `6 + 15` up.
 fn in_viewer_box(bolt: [f64; 3], p: [f64; 3]) -> bool {
@@ -192,17 +198,13 @@ impl Game<'_> {
             self.local_difficulty([f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])])
                 .effective,
         );
-        let below = &self
-            .res
-            .facts()
-            .get(self.world.block(pos[0], pos[1] - 1, pos[2]))
-            .name;
+        let below = self.world.block(pos[0], pos[1] - 1, pos[2]);
         let trap = self
             .ui
             .rules
             .bool_at(horizon_client::gamerules::vanilla::SPAWN_MOBS)
             && self.world.random.next_double() < difficulty * 0.01
-            && !below.ends_with("lightning_rod");
+            && !self.in_lightning_rods_tag(below);
         if !self.lightning_strike_allowed(None, pos, "weather") {
             return;
         }
@@ -234,14 +236,27 @@ impl Game<'_> {
             self.bolts.extend(fresh);
         }
     }
+    /// Whether `state` belongs to the world's `#minecraft:lightning_rods`, data packs
+    /// included (`BlockTags.LIGHTNING_RODS` for skeleton traps, `channeling.json` for
+    /// trident channeling).
+    pub(in crate::game) fn in_lightning_rods_tag(
+        &self,
+        state: horizon_world::registry::BlockStateId,
+    ) -> bool {
+        self.items()
+            .block_tags
+            .get("minecraft:lightning_rods")
+            .is_some_and(|rods| rods.contains(&*self.res.facts().get(state).name))
+    }
     /// `ServerLevel.findLightningRod`: `PoiManager.findClosest` over the
-    /// lightning rod points of interest within 128 blocks of `center` whose
-    /// block is the top (`WORLD_SURFACE`) of its column; the strike lands one
-    /// above it. Horizon keeps no point-of-interest index, so this scans the
-    /// loaded chunks the way `/locate poi` does.
+    /// lightning rod points of interest (`saved_poi`, covering vanilla rods and mod POI
+    /// extensions) within 128 blocks of `center` whose block is the top (`WORLD_SURFACE`)
+    /// of its column; the strike lands one above it. Horizon keeps no point-of-interest
+    /// index, so this scans the loaded chunks the way `/locate poi` does.
     fn find_lightning_rod(&self, center: [i32; 3]) -> Option<[i32; 3]> {
         const RANGE: i32 = 128;
         let facts = self.res.facts();
+        let registry = self.pack.assets.registry;
         let mut is_rod: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
         let mut best: Option<(i64, [i32; 3])> = None;
         let (cx0, cz0) = ((center[0] - RANGE) >> 4, (center[2] - RANGE) >> 4);
@@ -254,10 +269,12 @@ impl Game<'_> {
                 for (i, section) in chunk.sections.iter().enumerate() {
                     let mut rod = |state: u32| {
                         *is_rod.entry(state).or_insert_with(|| {
-                            facts
-                                .get(horizon_world::registry::BlockStateId(state))
-                                .name
-                                .ends_with("lightning_rod")
+                            registry
+                                .state(horizon_world::registry::BlockStateId(state))
+                                .is_some_and(|s| {
+                                    horizon_world::poi::saved_poi(s)
+                                        == Some(horizon_world::poi::PoiType::LightningRod)
+                                })
                         })
                     };
                     if !section.blocks.maybe_has(&mut rod) {
@@ -454,69 +471,69 @@ impl Game<'_> {
     }
     /// One bolt's tick (`LightningBolt.tick`); false once it is done.
     fn tick_one_bolt(&mut self, b: &mut Bolt) -> bool {
-            if b.life == 2 {
-                // A client's bolt draws the pitches from its own random. Here one
-                // bolt stands for both copies, and both randoms are unseeded.
-                let pitch = 0.8 + b.random.next_float() * 0.2;
-                self.audio.play(
-                    "minecraft:entity.lightning_bolt.thunder",
-                    Some(b.at),
-                    10000.0,
-                    pitch,
-                );
-                let pitch = 0.5 + b.random.next_float() * 0.2;
-                self.audio.play(
-                    "minecraft:entity.lightning_bolt.impact",
-                    Some(b.at),
-                    2.0,
-                    pitch,
-                );
+        if b.life == 2 {
+            // A client's bolt draws the pitches from its own random. Here one
+            // bolt stands for both copies, and both randoms are unseeded.
+            let pitch = 0.8 + b.random.next_float() * 0.2;
+            self.audio.play(
+                "minecraft:entity.lightning_bolt.thunder",
+                Some(b.at),
+                10000.0,
+                pitch,
+            );
+            let pitch = 0.5 + b.random.next_float() * 0.2;
+            self.audio.play(
+                "minecraft:entity.lightning_bolt.impact",
+                Some(b.at),
+                2.0,
+                pitch,
+            );
+            if !b.visual_only {
+                // Only Normal and Hard start fires with the strike itself.
+                if self.ui.difficulty >= 2 {
+                    let set = self.bolt_fire(b.at, 4, &mut b.random);
+                    b.fires += set;
+                }
+                self.strike_rod(b.at);
+            }
+            // LightningBolt.tick runs clearCopperOnLightningStrike for
+            // every server bolt, a skeleton trap's visual one included;
+            // a client's copy of a server bolt (spawn_remote_bolt) only
+            // flashes.
+            if self.remote.is_none() {
+                self.bolt_clear_copper(b.at);
+            }
+        }
+        b.life -= 1;
+        if b.life < 0 {
+            if b.flashes == 0 {
+                self.lightning_strike_triggers(b);
+                return false;
+            }
+            if b.life < -b.random.next_int_bound(10).unwrap_or(0) {
+                b.flashes -= 1;
+                b.life = 1;
+                b.seed = b.random.next_long();
                 if !b.visual_only {
-                    // Only Normal and Hard start fires with the strike itself.
-                    if self.ui.difficulty >= 2 {
-                        let set = self.bolt_fire(b.at, 4, &mut b.random);
-                        b.fires += set;
-                    }
-                    self.strike_rod(b.at);
-                }
-                // LightningBolt.tick runs clearCopperOnLightningStrike for
-                // every server bolt, a skeleton trap's visual one included;
-                // a client's copy of a server bolt (spawn_remote_bolt) only
-                // flashes.
-                if self.remote.is_none() {
-                    self.bolt_clear_copper(b.at);
+                    let set = self.bolt_fire(b.at, 0, &mut b.random);
+                    b.fires += set;
                 }
             }
-            b.life -= 1;
-            if b.life < 0 {
-                if b.flashes == 0 {
-                    self.lightning_strike_triggers(b);
-                    return false;
-                }
-                if b.life < -b.random.next_int_bound(10).unwrap_or(0) {
-                    b.flashes -= 1;
-                    b.life = 1;
-                    b.seed = b.random.next_long();
-                    if !b.visual_only {
-                        let set = self.bolt_fire(b.at, 0, &mut b.random);
-                        b.fires += set;
-                    }
+        }
+        if b.life >= 0 {
+            if self.flash == 0 {
+                self.lightning_seen[1] += 1;
+            }
+            self.flash = 2;
+            if !b.visual_only {
+                let struck = self.thunder_hit(b);
+                if let Some(cause) = b.cause {
+                    let who = cause.map_or(Target::Player, Target::Guest);
+                    self.for_player(who, |g| g.trigger_channeled_lightning(&struck));
                 }
             }
-            if b.life >= 0 {
-                if self.flash == 0 {
-                    self.lightning_seen[1] += 1;
-                }
-                self.flash = 2;
-                if !b.visual_only {
-                    let struck = self.thunder_hit(b);
-                    if let Some(cause) = b.cause {
-                        let who = cause.map_or(Target::Player, Target::Guest);
-                        self.for_player(who, |g| g.trigger_channeled_lightning(&struck));
-                    }
-                }
-            }
-            true
+        }
+        true
     }
     /// `LightningRodBlock.onLightningStrike`: powered for 8 ticks.
     fn strike_rod(&mut self, at: [f64; 3]) {
@@ -526,7 +543,12 @@ impl Game<'_> {
             at[2].floor() as i32,
         ];
         let state = self.world.block(p[0], p[1], p[2]);
-        if !self.res.facts().get(state).name.ends_with("lightning_rod") {
+        if !self
+            .res
+            .behaviours()
+            .data(state)
+            .is(horizon_world::level::classes::Class::LightningRod)
+        {
             return;
         }
         let registry = self.pack.assets.registry;
@@ -681,9 +703,9 @@ impl Game<'_> {
             if let Some(new_id) = self.convert_to(&old, outcome, params, false, |_, _| {}) {
                 if !burn && let Some(new) = self.mobs.iter_mut().find(|m| m.id == new_id) {
                     new.fire_ticks = old.fire_ticks;
-            }
+                }
                 return Some(true);
-        }
+            }
         }
         let index = self.mobs.iter().position(|m| m.id == id && m.alive())?;
         let damage = Damage {
@@ -925,18 +947,50 @@ impl Game<'_> {
         &self,
         camera: glam::DVec3,
     ) -> Vec<horizon_client::gfx::lightning::Bolt> {
+        self.bolts_in_range(camera).map(bolt_instance).collect()
+    }
+
+    /// The bolts this frame draws: [`Self::bolt_instances`] but for those a mod hid.
+    pub(super) fn drawn_bolts(
+        &self,
+        camera: glam::DVec3,
+    ) -> Vec<horizon_client::gfx::lightning::Bolt> {
+        self.bolts_in_range(camera)
+            .filter(|b| !self.render_canceled(b.id))
+            .map(bolt_instance)
+            .collect()
+    }
+
+    fn bolts_in_range(&self, camera: glam::DVec3) -> impl Iterator<Item = &Bolt> {
         let range = 64.0 * self.view_scale();
         self.bolts
             .iter()
-            .filter(|b| {
-                let at = glam::DVec3::new(b.at[0], b.at[1], b.at[2]);
-                at.distance_squared(camera) < range * range
-            })
-            .map(|b| horizon_client::gfx::lightning::Bolt {
-                at: b.at,
-                seed: b.seed,
-            })
-            .collect()
+            .filter(move |b| glam::DVec3::from(b.at).distance_squared(camera) < range * range)
+    }
+
+    /// The mods' render hooks of each bolt. Bolts have a pass of their own, so this runs with the
+    /// frame's other entities, whose geometry what a mod draws joins.
+    pub(super) fn bolt_render_hooks(
+        &self,
+        camera: glam::DVec3,
+        partial: f32,
+        out: &mut Vec<horizon_client::mesher::Vertex>,
+    ) {
+        for b in self.bolts_in_range(camera) {
+            if self.mod_entity_pre(camera, out, || {
+                let at = b.at.into();
+                super::native_thing_draw::Thing::new(
+                    b.id,
+                    "minecraft:lightning_bolt",
+                    partial,
+                    at,
+                    at,
+                )
+                .lit(horizon_client::block_entity_render::vertex_light(0xFF))
+            }) {
+                self.mod_entity_post(camera, out);
+            }
+        }
     }
 }
 
@@ -1423,9 +1477,7 @@ mod tests {
         let mut seed = 0;
         loop {
             let mut probe = LevelRandom::for_level(LegacyRandom::new(seed));
-            if probe.next_int_bound(100_000) == Ok(0)
-                && probe.next_int_bound(100_000) != Ok(0)
-            {
+            if probe.next_int_bound(100_000) == Ok(0) && probe.next_int_bound(100_000) != Ok(0) {
                 break;
             }
             seed += 1;
@@ -1438,9 +1490,7 @@ mod tests {
         game.thunder_pass(&[(0, 0), (1, 0)]);
         assert_eq!(
             game.block_ticks.random_tick_value,
-            before
-                .wrapping_mul(3)
-                .wrapping_add(1_013_904_223),
+            before.wrapping_mul(3).wrapping_add(1_013_904_223),
             "one strike column drawn, for the hit chunk only"
         );
         assert_eq!(

@@ -18,6 +18,8 @@ use model_reducing::{full_size_sprites, mod_namespaces, reducible_model_sprites}
 mod animate;
 #[cfg(test)]
 mod atlas_32x_tests;
+#[cfg(test)]
+mod atlas_limit_tests;
 pub mod cit_glint;
 mod clip_corner;
 pub mod decode_cache;
@@ -197,18 +199,36 @@ pub struct HudAtlas {
 }
 /// Atlas rows reserved for glyphs rasterized at run time.
 pub const GLYPH_ROWS: u32 = 512;
-/// The largest atlas side: the 2D texture limit of the GPUs Horizon runs on
-/// (Apple silicon, RADV and Intel allow 16384; NVIDIA 32768).
+/// The largest atlas side of the GPUs Horizon runs on: Apple silicon, RADV and
+/// Intel allow 16384; NVIDIA 32768. Also the side the atlas falls back to until
+/// a renderer has opened (a headless test), before the device's own limit is
+/// noted.
 pub const MAX_ATLAS_SIZE: u32 = 16384;
+/// The largest atlas side Horizon ever lays out, whatever a device reports:
+/// NVIDIA's 32768 `max_texture_dimension_2d` (a 32768² RGBA atlas is 4 GiB).
+/// A device reporting more than that is absurd, and is capped here.
+pub const MAX_ATLAS_SIDE: u32 = 32768;
+/// The most RGBA bytes the atlas may take, whatever side the device allows: it is built in
+/// memory and then held again by the GPU, and a 32768² one would be 4 GiB. 1 GiB is a full
+/// [`MAX_ATLAS_SIZE`] atlas, what was already uploaded before: no out-of-memory error scope
+/// surrounds the texture's creation, so a larger one would end the game on a small GPU.
+const MAX_ATLAS_BYTES: usize = 1 << 30;
+/// The RGBA bytes of a `width` x `height` atlas. None past [`MAX_ATLAS_BYTES`].
+fn atlas_bytes(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+        .filter(|&bytes| bytes <= MAX_ATLAS_BYTES)
+}
 /// The opened device's `max_texture_dimension_2d`, noted by `Renderer::new`
 /// (`gfx.rs`): a resource load runs on its own threads and reads it here, as it
 /// reads the adapter's sprite arrays there. Until a renderer has opened (a
 /// headless test), [`MAX_ATLAS_SIZE`].
 static ATLAS_TEXTURE_LIMIT: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(MAX_ATLAS_SIZE);
-/// `gpu_limit` as an atlas side: at least a texel, at most [`MAX_ATLAS_SIZE`].
+/// `gpu_limit` as an atlas side: at least a texel, at most [`MAX_ATLAS_SIDE`].
 fn clamp_atlas_limit(gpu_limit: u32) -> u32 {
-    gpu_limit.clamp(1, MAX_ATLAS_SIZE)
+    gpu_limit.clamp(1, MAX_ATLAS_SIDE)
 }
 /// Note the device's texture limit for the atlases built from now on
 /// (`Renderer::new`, before it wakes the loads waiting for its adapter).
@@ -219,7 +239,7 @@ pub(crate) fn note_atlas_limit(gpu_limit: u32) {
     );
 }
 /// The largest atlas side a pack may lay out: the GPU's limit, at most
-/// [`MAX_ATLAS_SIZE`].
+/// [`MAX_ATLAS_SIDE`].
 pub(crate) fn atlas_limit() -> u32 {
     clamp_atlas_limit(ATLAS_TEXTURE_LIMIT.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -1467,7 +1487,11 @@ impl HudAtlas {
                     Self::shelves(images, width, true),
                 ]
                 .into_iter()
-                .filter(|(_, glyph_region)| glyph_region + GLYPH_ROWS <= max)
+                .filter(|(_, glyph_region)| {
+                    let rows = glyph_region + GLYPH_ROWS;
+                    // `pack` rounds the height up to a multiple of 1024.
+                    rows <= max && atlas_bytes(width, rows.next_multiple_of(1024)).is_some()
+                })
                 .min_by_key(|&(_, glyph_region)| glyph_region);
                 if let Some((placements, glyph_region)) = best {
                     return Ok((width, placements, glyph_region));
@@ -1476,7 +1500,7 @@ impl HudAtlas {
             if width >= max {
                 let texels: u64 = images.iter().map(|i| u64::from(i.1) * u64::from(i.2)).sum();
                 return Err(format!(
-                    "the textures ({} images, {texels} texels) do not fit a {max}x{max} atlas",
+                    "the textures ({} images, {texels} texels) do not fit a {max}x{max} atlas of at most 1 GiB",
                     images.len()
                 )
                 .into());
@@ -2075,7 +2099,9 @@ impl HudAtlas {
         // A multiple of 1024 rather than a power of two: the default resources
         // need 4096x5120 (8192 rows before), Faithful 32x 4096x12288 (16384).
         let height = (glyph_region + GLYPH_ROWS).next_multiple_of(1024);
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let bytes = atlas_bytes(width, height)
+            .ok_or_else(|| format!("a {width}x{height} atlas is past the 1 GiB limit"))?;
+        let mut pixels = vec![0u8; bytes];
         let mut sprites = HashMap::new();
         let mut at_scale_one = HashMap::new();
         let mut translucent = HashSet::new();
@@ -2505,6 +2531,9 @@ pub enum Blend {
     /// A baked GUI item material, with `Lighting.Entry.ITEMS_3D` when true
     /// and `ITEMS_FLAT` when false.
     ItemModel(bool),
+    /// [`HudBatch::blur_region`]: not drawn with the batch. The renderer blurs what was drawn
+    /// before it under these quads, by the strength whose bits this holds.
+    Region(u32),
 }
 
 /// The blend selected by `GuiGraphicsExtractor.fill` and `textHighlight`.
@@ -2756,6 +2785,17 @@ impl HudBatch {
         self.pictures.append(&mut other.pictures);
         self.inline_profiles.append(&mut other.inline_profiles);
     }
+    /// Takes back the geometry in `vertices`: what follows moves down, with its blends.
+    pub fn remove(&mut self, vertices: std::ops::Range<usize>) {
+        let (start, end) = (vertices.start as u32, vertices.end as u32);
+        let moved = |at: u32| at.min(start) + at.saturating_sub(end);
+        self.blends.retain_mut(|(range, _)| {
+            *range = moved(range.start)..moved(range.end);
+            range.start < range.end
+        });
+        self.blur_at = moved(self.blur_at);
+        self.vertices.drain(vertices);
+    }
     /// Draw the vertices added since `start` with the inverting blend.
     pub fn invert_since(&mut self, start: usize) {
         self.blend_since(start, Blend::Invert);
@@ -2767,7 +2807,11 @@ impl HudBatch {
             return;
         }
         match self.blends.last_mut() {
-            Some((last, b)) if last.end == range.start && *b == blend => last.end = range.end,
+            Some((last, b))
+                if last.end == range.start && *b == blend && !matches!(blend, Blend::Region(_)) =>
+            {
+                last.end = range.end
+            }
             _ => self.blends.push((range, blend)),
         }
     }
@@ -2789,6 +2833,53 @@ impl HudBatch {
             );
         }
         self.fill_with(atlas, [x, y, w, h], rgba(0, 0, 255, 255), GuiFill::Additive);
+    }
+    /// Blurs what is drawn so far under `rect` (`[x, y, w, h]`), its corners rounded by
+    /// `corner_radius`, by `strength` framebuffer pixels (`menuBackgroundBlurriness`'s unit).
+    /// Draws nothing for a rectangle without area.
+    pub fn blur_region(&mut self, rect: [f32; 4], corner_radius: f32, strength: f32) {
+        let [x, y, w, h] = rect;
+        if !(w > 0.0 && h > 0.0) {
+            return;
+        }
+        let half = [w / 2.0, h / 2.0];
+        let radius = corner_radius.clamp(0.0, half[0].min(half[1]));
+        let start = self.vertices.len();
+        // `uv` is the offset from the centre and `glint_uv` the half size, so a pose that
+        // moves or scales the quad, or a clip that cuts it, keeps its corners.
+        for [sx, sy] in [
+            [-1.0, -1.0],
+            [1.0, -1.0],
+            [1.0, 1.0],
+            [-1.0, -1.0],
+            [1.0, 1.0],
+            [-1.0, 1.0],
+        ] {
+            let offset = [sx * half[0], sy * half[1]];
+            self.vertices.push(HudVertex {
+                pos: [x + half[0] + offset[0], y + half[1] + offset[1]],
+                uv: offset,
+                color: u32::MAX,
+                depth: radius,
+                glint_uv: half,
+                cit_tint: u32::MAX,
+                text: 0,
+            });
+        }
+        self.blend_since(start, Blend::Region(strength.to_bits()));
+    }
+    /// The [`Self::blur_region`] runs of `vertices`, in order, each with its strength.
+    pub(crate) fn blur_regions(
+        &self,
+        vertices: std::ops::Range<u32>,
+    ) -> impl Iterator<Item = (std::ops::Range<u32>, f32)> + '_ {
+        self.blends.iter().filter_map(move |(run, blend)| {
+            let Blend::Region(strength) = *blend else {
+                return None;
+            };
+            let run = run.start.max(vertices.start)..run.end.min(vertices.end);
+            (!run.is_empty()).then(|| (run, f32::from_bits(strength)))
+        })
     }
     /// The vertex ranges in order, each with its blend.
     pub fn runs(&self) -> Vec<(std::ops::Range<u32>, Blend)> {
@@ -4196,6 +4287,7 @@ impl HudUniform {
     }
 }
 use crate::gfx::hud_coverage::{self, Pipeline};
+use crate::gfx::reuse::{side_by_side, together};
 
 /// `BlendFunction.INVERT`: ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_COLOR, ONE, ZERO.
 const GUI_INVERT: wgpu::BlendState = wgpu::BlendState {
@@ -4222,6 +4314,7 @@ pub struct HudRenderer {
     dynamic_groups: HashMap<u32, (u64, wgpu::BindGroup)>,
     dynamic_missing_group: Option<wgpu::BindGroup>,
     pub sprite_animations: Vec<(Rect, crate::sprites::SpriteAnimation, (usize, usize, u32))>,
+    gpu_animator: Option<animate::HudGpuAnimator>,
     animate_scratch: animate::AnimateScratch,
     /// The shared atlas texture, for run-time glyph uploads.
     pub atlas_texture: Option<wgpu::Texture>,
@@ -4441,6 +4534,27 @@ impl HudRenderer {
             let source = wgpu::ShaderSource::Wgsl(include_str!("hud.wgsl").into());
             Pipeline::new(device, &desc, source, coverage).expect("the HUD's coverage")
         };
+        let add = GUI_ADD;
+        let channel_delta = |label, operation| {
+            create(
+                label,
+                wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                },
+                "fs_channel_delta",
+                None,
+            )
+        };
+        together! { side_by_side(device);
         let pipeline = create("HUD", wgpu::BlendState::ALPHA_BLENDING, "fs_main", None);
         let picture_pipeline = create(
             "HUD picture",
@@ -4474,26 +4588,6 @@ impl HudRenderer {
         );
         let invert_pipeline = create("HUD crosshair", GUI_INVERT, "fs_crosshair", None);
         let additive_pipeline = create("HUD text highlight", GUI_ADDITIVE, "fs_main", None);
-        let add = GUI_ADD;
-        let channel_delta = |label, operation| {
-            create(
-                label,
-                wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::SrcAlpha,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation,
-                    },
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Zero,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                },
-                "fs_channel_delta",
-                None,
-            )
-        };
         let alpha_add_pipeline = channel_delta("HUD add channels", wgpu::BlendOperation::Add);
         let alpha_subtract_pipeline = channel_delta(
             "HUD subtract channels",
@@ -4535,6 +4629,7 @@ impl HudRenderer {
             "fs_end_portal",
             None,
         );
+        }
         let capacity = 1 << 16;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("HUD vertices"),
@@ -4548,6 +4643,7 @@ impl HudRenderer {
             dynamic_missing_group: None,
             atlas_texture: None,
             sprite_animations: Vec::new(),
+            gpu_animator: None,
             animate_scratch: animate::AnimateScratch::default(),
             pipeline,
             picture_pipeline,
@@ -4813,6 +4909,10 @@ impl HudRenderer {
             None,
         );
     }
+    /// The prepared vertices and the zoom they are drawn at, for the renderer's region blur.
+    pub(crate) fn prepared_vertices(&self) -> (&wgpu::Buffer, f32) {
+        (&self.buffer, self.zoom)
+    }
     /// Draw part of the prepared batch, preserving its blend/depth runs.
     pub fn draw_range(
         &self,
@@ -4895,6 +4995,7 @@ impl HudRenderer {
                     pass.set_scissor_rect(0, 0, size[0], size[1]);
                 }
                 let pipeline = match blend {
+                    Blend::Region(_) => continue,
                     Blend::Picture(id) => {
                         self.draw_picture(&mut pass, *id, range.clone(), coverage.is_some());
                         continue;
@@ -5044,6 +5145,37 @@ mod tests {
         assert!(result.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
     }
     use super::*;
+
+    #[test]
+    fn consecutive_blur_calls_keep_separate_snapshots() {
+        let mut hud = HudBatch::scratch([640, 480]);
+        hud.blur_region([5.0, 5.0, 40.0, 40.0], 0.0, 5.0);
+        hud.blur_region([5.0, 5.0, 40.0, 40.0], 0.0, 5.0);
+        assert_eq!(
+            hud.blur_regions(0..u32::MAX).collect::<Vec<_>>(),
+            [(0..6, 5.0), (6..12, 5.0)]
+        );
+    }
+
+    #[test]
+    fn a_blur_region_is_clipped_and_appended_with_its_corners() {
+        let mut hud = HudBatch::scratch([640, 480]);
+        hud.blur_region([0.0, 0.0, 40.0, 20.0], 99.0, 5.0);
+        let mut other = HudBatch::scratch([640, 480]);
+        other.blur_region([0.0, 0.0, 40.0, 20.0], 4.0, 8.0);
+        other.clip_since(0, 20.0, 0.0, 40.0, 20.0);
+        hud.append(&mut other);
+        let regions: Vec<_> = hud.blur_regions(0..u32::MAX).collect();
+        assert_eq!(regions, [(0..6, 5.0), (6..12, 8.0)]);
+        assert_eq!(hud.vertices[0].depth, 10.0, "the radius fits the height");
+        // The cut quad's left edge is at the rectangle's centre.
+        let cut = &hud.vertices[6..];
+        assert!(
+            cut.iter()
+                .all(|v| v.pos[0] >= 20.0 && v.glint_uv == [20.0, 10.0])
+        );
+        assert!(cut.iter().all(|v| v.uv[0] == v.pos[0] - 20.0));
+    }
 
     #[test]
     fn an_appended_batch_keeps_its_scenes_apart() {
@@ -8637,6 +8769,35 @@ texture=wide",
                 .collect();
             assert_eq!(actual, expected, "blur at {split}");
         }
+    }
+    #[test]
+    fn removing_geometry_moves_the_rest_down_with_its_blends() {
+        let vertex = |n: usize| HudVertex {
+            pos: [n as f32, 0.0],
+            uv: [0.0; 2],
+            color: u32::MAX,
+            depth: 0.0,
+            glint_uv: [0.0; 2],
+            cit_tint: u32::MAX,
+            text: 0,
+        };
+        let mut batch = HudBatch::scratch([320, 240]);
+        for n in 0..12 {
+            batch.vertices.push(vertex(n));
+            match n {
+                3 => batch.blend_since(1, Blend::Invert),
+                6 => batch.blend_since(5, Blend::Additive),
+                10 => batch.blend_since(8, Blend::Invert),
+                _ => {}
+            }
+        }
+        // Cuts the end of the first run, the whole second and the start of the third.
+        batch.blur_at = 10;
+        batch.remove(3..9);
+        assert_eq!(batch.blur_at, 4);
+        let left: Vec<f32> = batch.vertices.iter().map(|v| v.pos[0]).collect();
+        assert_eq!(left, [0.0, 1.0, 2.0, 9.0, 10.0, 11.0]);
+        assert_eq!(batch.blends, [(1..3, Blend::Invert), (3..5, Blend::Invert)]);
     }
     #[test]
     fn container_origins_use_java_integer_division() {

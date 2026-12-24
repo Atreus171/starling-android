@@ -18,7 +18,7 @@ use super::{
     biome_chunk::{BiomeChunk, BiomeRegionError, BlockBiomeChunk, bake_block_biomes},
     biome_chunks::BiomeChunks,
     biome_source::{BiomeSourceCatalog, ResolvedBiomeSource, regions::RegionLayout},
-    biome_temperature::{BiomeTemperature, BiomeTemperatureSettings},
+    biome_temperature::{BiomeTemperature, BiomeTemperatureSettings, Precipitation},
     carver::{CarverCatalog, WorldCarver, generate_carving_mask_seeded},
     carving::{CarvingBlocks, apply_carving_mask_shared},
     climate::{ClimateSampler, decode_parameter, quantize},
@@ -70,6 +70,10 @@ pub enum GeneratorError {
     Decode(DecodeError),
     /// A resource is missing or inconsistent with the block registry.
     Resource(String),
+    /// A world names a resource (its kind and id) that nothing loaded has.
+    Missing(&'static str, String),
+    /// A mod's or a data pack's dimension type whose build range is not usable.
+    BuildRange(String),
     /// A generation stage failed; the chunk is incomplete.
     Stage(&'static str, String),
 }
@@ -79,11 +83,62 @@ impl std::fmt::Display for GeneratorError {
             Self::Io(e) => e.fmt(f),
             Self::Decode(e) => e.fmt(f),
             Self::Resource(e) => write!(f, "invalid generator resources: {e}"),
+            Self::Missing(kind, id) => {
+                write!(f, "invalid generator resources: missing {kind} {id}")?;
+                if let Some(namespace) = added_namespace(id) {
+                    write!(
+                        f,
+                        ": the mod or data pack that adds \"{namespace}\" is not installed, \
+                         or its file was left out (see horizon-mod-content-warnings.txt)"
+                    )?;
+                }
+                Ok(())
+            }
+            Self::BuildRange(id) => write!(
+                f,
+                "invalid generator resources: dimension type {id} has no valid min_y and height: \
+                 update or fix the mod or data pack that adds it"
+            ),
             Self::Stage(stage, e) => write!(f, "{stage} failed: {e}"),
         }
     }
 }
 impl std::error::Error for GeneratorError {}
+impl GeneratorError {
+    /// Whether what is missing or unusable is a mod's or a data pack's, not the game's.
+    pub fn is_added_resource(&self) -> bool {
+        match self {
+            Self::Missing(_, id) => added_namespace(id).is_some(),
+            Self::BuildRange(_) => true,
+            _ => false,
+        }
+    }
+}
+/// The build range of a level stem's `type`. One that is gone with its mod, or
+/// unusable, must not give the level another build height: its saved chunks would
+/// be cut to it. A vanilla type that a pack breaks keeps vanilla's.
+pub(super) fn checked_height(
+    types: &BTreeMap<String, String>,
+    ty: &Value,
+) -> Result<overrides::LevelHeight, GeneratorError> {
+    overrides::LevelHeight::of_level_type(ty, types).ok_or_else(|| match ty {
+        Value::String(id) => {
+            let id = horizon_core::identifier::parse_or_keep(id);
+            if types.contains_key(&id) {
+                GeneratorError::BuildRange(id)
+            } else {
+                GeneratorError::Missing("dimension type", id)
+            }
+        }
+        Value::Object(_) => GeneratorError::BuildRange("(inline)".to_owned()),
+        _ => GeneratorError::BuildRange(ty.to_string()),
+    })
+}
+/// The namespace of `id` when it is not vanilla's (which an empty one is).
+pub fn added_namespace(id: &str) -> Option<&str> {
+    let (namespace, _) = id.split_once(':')?;
+    (!matches!(namespace, "" | "minecraft")).then_some(namespace)
+}
 impl From<io::Error> for GeneratorError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
@@ -501,6 +556,8 @@ struct PipelineCore<R: RandomSource> {
     /// The terrain density's cell lattice each biome chunk's climate volume
     /// sampled, for the noise fill of this chunk and its -X/-Z neighbours.
     lattice_cache: LatticeCache,
+    /// Preliminary surface levels the aquifers of neighbouring chunks share.
+    surface_levels: Arc<super::aquifer::SurfaceLevels>,
     biome_work: ChunkWork,
     carver_cache: CarverCache,
     pub(super) decoration: Option<Arc<super::generator_decoration::Decoration>>,
@@ -945,6 +1002,7 @@ where
             picker,
             biome_cache: BiomeCache::new(),
             lattice_cache: LatticeCache::new(),
+            surface_levels: Default::default(),
             biome_work: ChunkWork::new(),
             carver_cache: CarverCache::new(),
             decoration: None,
@@ -1446,6 +1504,10 @@ where
             .structures
             .as_ref()
             .and_then(|s| s.beardifier(&references, &across, pos));
+        // World fields belong to this chunk, and a mod's density function may answer anything.
+        let shares_surfaces = beard.is_none()
+            && blender.is_empty()
+            && super::mod_density_functions::mod_density_function_types().is_empty();
         if beard.is_some() || !blender.is_empty() {
             let mut fields = horizon_core::density::WorldFields::default();
             if let Some(beard) = beard {
@@ -1487,7 +1549,8 @@ where
                     context,
                 )
                 .map_err(stage("aquifer"))?
-                .for_terrain(),
+                .for_terrain()
+                .share_surfaces(shares_surfaces.then(|| self.surface_levels.clone())),
             ),
             None => Box::new(DisabledAquifer::new(
                 self.picker,
@@ -1724,6 +1787,15 @@ impl<R: RandomSource> Pipeline<R>
 where
     R::Positional: Clone + Send + Sync,
 {
+    /// Whether generation lays snow on top of a far sample, but for what the block there is:
+    /// `Biome.shouldSnow`, in a biome that has the feature asking it.
+    fn snows_on(&self, worker: &mut WorkerState, sample: &SurfaceSample, x: i32, z: i32) -> bool {
+        sample.water.is_none()
+            && self.data.freezes_top(sample.biome)
+            && worker.temperatures[sample.biome.0 as usize]
+                .precipitation_at(BlockPos::new(x, sample.height, z), self.settings.sea_level)
+                == Precipitation::Snow
+    }
     /// WorldGenRegion's level random, positioned at the center chunk.
     fn region_random_at(&self, center: ChunkPos) -> R {
         self.root
@@ -2509,6 +2581,9 @@ trait SeededPipeline: Send + Sync {
     /// Whether the level is superflat (`FlatLevelSource`), whose `spawnOriginalMobs` places
     /// nothing.
     fn flat(&self) -> bool;
+    /// Whether the level is superflat with `features` off: its biome's own features, trees
+    /// among them, never decorate it.
+    fn flat_without_features(&self) -> bool;
     /// The level's build range (minimum Y, height).
     fn level(&self) -> (i32, i32);
     fn surface_sample(
@@ -2672,6 +2747,7 @@ where
     fn release_caches(&self) {
         self.biome_cache.clear();
         self.lattice_cache.clear();
+        self.surface_levels.clear();
         self.carver_cache.clear();
     }
     fn cache_census(&self) -> CacheCensus {
@@ -2764,6 +2840,9 @@ where
     }
     fn flat(&self) -> bool {
         self.flat.is_some()
+    }
+    fn flat_without_features(&self) -> bool {
+        self.flat.as_ref().is_some_and(|flat| !flat.features)
     }
     fn level(&self) -> (i32, i32) {
         (self.settings.level_min_y, self.settings.level_height)
@@ -3076,6 +3155,7 @@ where
                 state,
                 water,
                 biome,
+                snows: false,
             });
         }
         let y = height - 1;
@@ -3125,12 +3205,16 @@ where
                 spans.insert(index, (y, max, state));
             }
         }
-        Some(SurfaceSample {
+        drop(material);
+        let mut sample = SurfaceSample {
             height,
             state,
             water,
             biome,
-        })
+            snows: false,
+        };
+        sample.snows = self.snows_on(worker, &sample, x, z);
+        Some(sample)
     }
     fn lod_grid(
         &self,
@@ -3491,9 +3575,18 @@ where
                     state,
                     water,
                     biome,
+                    snows: false,
                 }),
                 spans,
             ));
+        }
+        drop(material);
+        for (index, (sample, _)) in result.iter_mut().enumerate() {
+            if let Some(sample) = sample {
+                let wx = x + (index % side) as i32 * width;
+                let wz = z + (index / side) as i32 * width;
+                sample.snows = self.snows_on(worker, sample, wx, wz);
+            }
         }
         Ok(result)
     }
@@ -3649,6 +3742,7 @@ impl OverworldGenerator {
                     state,
                     water,
                     biome: sample.biome,
+                    snows: sample.snows,
                 });
             }
         }
@@ -3763,10 +3857,11 @@ impl OverworldGenerator {
             let preset_json: Value = serde_json::from_str(
                 data.world_presets
                     .get(preset)
-                    .ok_or_else(|| resource(format!("missing world preset {preset}")))?,
+                    .ok_or_else(|| GeneratorError::Missing("world preset", preset.to_owned()))?,
             )?;
             preset_json["dimensions"][dimension].clone()
         };
+        checked_height(&data.dimension_types, &stem["type"])?;
         match stem["generator"]["type"].as_str() {
             Some("minecraft:noise") => {}
             // `FlatLevelSource`: a data pack's or mod's level stem may be superflat too.
@@ -3817,13 +3912,13 @@ impl OverworldGenerator {
         let generator = &stem["generator"];
         // The level's build range: its dimension type's, a data pack's
         // over the vanilla one.
-        let level = overrides::LevelHeight::of_type(&stem["type"], &data.dimension_types)
-            .map(|h| (h.min_y, h.height));
+        let height = checked_height(&data.dimension_types, &stem["type"])?;
+        let level = Some((height.min_y, height.height));
         let mut settings_json: Value = match &generator["settings"] {
             Value::String(name) => serde_json::from_str(
                 data.settings
                     .get(name)
-                    .ok_or_else(|| resource(format!("missing noise settings {name}")))?,
+                    .ok_or_else(|| GeneratorError::Missing("noise settings", name.clone()))?,
             )?,
             inline => inline.clone(),
         };
@@ -3933,6 +4028,11 @@ impl OverworldGenerator {
     pub fn is_flat(&self) -> bool {
         self.pipeline.flat()
     }
+    /// Whether the level is superflat with `features` off, so no biome feature (trees among
+    /// them) decorates it.
+    pub fn flat_without_features(&self) -> bool {
+        self.pipeline.flat_without_features()
+    }
     /// The noise range the noise settings asked for and the part of it
     /// inside the dimension's build height, when the settings reach past it.
     pub fn noise_clamped(&self) -> Option<(NoiseSettings, NoiseSettings)> {
@@ -4028,6 +4128,8 @@ pub struct SurfaceSample {
     pub state: BlockStateId,
     pub water: Option<(i32, BlockStateId)>,
     pub biome: BiomeId,
+    /// Snow falls on it: it stands in the open, where its biome is cold enough.
+    pub snows: bool,
 }
 
 pub type LodColumn = (Option<SurfaceSample>, Vec<(i32, i32, BlockStateId)>);
@@ -7702,6 +7804,53 @@ mod tests {
         );
     }
 
+    /// Far columns of a cold biome have snow only if its features lay it in the real chunks.
+    #[test]
+    fn far_samples_snow_only_in_biomes_that_freeze_their_top_layer() {
+        // How many of the snowy taiga's dry far columns have snow, and how many there are.
+        let snow = |steps: serde_json::Value| {
+            let mut fixture = build_synthetic_reuse_data();
+            let taiga = fixture.data.biome_id("minecraft:snowy_taiga").unwrap();
+            let data = Arc::get_mut(&mut fixture.data).unwrap();
+            let json = &mut data.biome_json[taiga.0 as usize];
+            let mut biome: serde_json::Value = serde_json::from_str(json).unwrap();
+            biome["features"] = steps;
+            *json = biome.to_string();
+            let resources = data.feature_resources.as_mut().unwrap();
+            resources.placed.insert(
+                "pack:frost".into(),
+                r#"{"feature": {"type": "freeze_top_layer"}, "placement": []}"#.into(),
+            );
+            resources
+                .feature_tags
+                .insert("pack:cold".into(), r#"{"values": ["pack:frost"]}"#.into());
+            let generator = OverworldGenerator::for_world(
+                Arc::clone(&fixture.data),
+                12345,
+                "minecraft:normal",
+                "minecraft:overworld",
+                false,
+            )
+            .unwrap();
+            let mut worker = generator.worker();
+            let mut samples: Vec<_> = worker
+                .lod_grid(0, 0, 16, 32, true)
+                .unwrap()
+                .into_iter()
+                .filter_map(|(sample, _)| sample)
+                .collect();
+            samples.extend((0..32).filter_map(|i| worker.surface_sample(i * 16, i * 16)));
+            samples.retain(|sample| sample.biome == taiga && sample.water.is_none());
+            assert!(!samples.is_empty(), "no dry snowy taiga in the sample");
+            let snowy = samples.iter().filter(|sample| sample.snows).count();
+            (snowy, samples.len())
+        };
+        let (snowy, dry) = snow(serde_json::json!([["minecraft:freeze_top_layer"]]));
+        assert_eq!(snowy, dry);
+        assert_eq!(snow(serde_json::json!(["#pack:cold"])), (dry, dry));
+        assert_eq!(snow(serde_json::json!([["minecraft:ore_coal"]])), (0, dry));
+    }
+
     #[test]
     fn decoration_error_preserves_caller_chunks_and_standin_pool() {
         let fixture = build_synthetic_reuse_data();
@@ -8846,5 +8995,75 @@ mod tests {
             results_a,
             "chunk output must be identical across 1 vs 8 concurrent workers"
         );
+    }
+}
+
+#[cfg(test)]
+mod missing_resource_tests {
+    use super::*;
+
+    #[test]
+    fn a_level_needs_its_dimension_types_build_range() {
+        let types = BTreeMap::from([
+            (
+                "litho:tall".to_owned(),
+                r#"{"min_y":-64,"height":512}"#.to_owned(),
+            ),
+            ("litho:partial".to_owned(), r#"{"height":128}"#.to_owned()),
+            ("litho:bad".to_owned(), r#"{"height":500}"#.to_owned()),
+            ("minecraft:overworld".to_owned(), "{}".to_owned()),
+        ]);
+        let check = |ty: Value| checked_height(&types, &ty);
+        for (ty, range) in [
+            (Value::from("litho:tall"), (-64, 512)),
+            // A pack broke this one.
+            ("minecraft:overworld".into(), (-64, 384)),
+            ("minecraft:the_end".into(), (0, 256)),
+            ("overworld".into(), (-64, 384)),
+            (":overworld".into(), (-64, 384)),
+            (serde_json::json!({"min_y": 0, "height": 256}), (0, 256)),
+        ] {
+            let height = check(ty.clone()).unwrap();
+            assert_eq!((height.min_y, height.height), range, "{ty}");
+        }
+        for ty in ["litho:gone", "minecraft:gone"] {
+            assert!(matches!(
+                check(ty.into()),
+                Err(GeneratorError::Missing("dimension type", _))
+            ));
+        }
+        for ty in [
+            Value::from("litho:bad"),
+            "litho:partial".into(),
+            serde_json::json!({"min_y": 0, "height": 250}),
+            Value::Null,
+            7.into(),
+            serde_json::json!([]),
+        ] {
+            assert!(matches!(check(ty), Err(GeneratorError::BuildRange(_))));
+        }
+    }
+
+    /// Preparing the game's data again can't bring back a mod's file, so its
+    /// absence names the mod, not the bundle.
+    #[test]
+    fn a_missing_mod_resource_names_its_namespace() {
+        let added = GeneratorError::Missing("noise settings", "litho:gameplay".into());
+        assert!(added.is_added_resource());
+        assert!(GeneratorError::BuildRange("litho:tall".into()).is_added_resource());
+        assert_eq!(
+            added.to_string(),
+            "invalid generator resources: missing noise settings litho:gameplay: the mod or data \
+             pack that adds \"litho\" is not installed, or its file was left out (see \
+             horizon-mod-content-warnings.txt)"
+        );
+        let vanilla = GeneratorError::Missing("noise settings", "minecraft:overworld".into());
+        assert!(!vanilla.is_added_resource());
+        assert_eq!(
+            vanilla.to_string(),
+            "invalid generator resources: missing noise settings minecraft:overworld"
+        );
+        // An empty namespace is vanilla's.
+        assert!(!GeneratorError::Missing("noise settings", ":gone".into()).is_added_resource());
     }
 }

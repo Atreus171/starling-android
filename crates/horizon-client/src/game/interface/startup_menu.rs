@@ -76,6 +76,11 @@ fn quick_play_server(saves: &std::path::Path, address: &str, name: String) -> Pe
 }
 
 impl StartupMenu {
+    /// Forgets the keys held down, for a window that takes over from another.
+    pub fn release_keys(&mut self) {
+        self.physical_keys.clear();
+        self.modifiers = ModifiersState::empty();
+    }
     pub fn new(options: &Options, pack_error: Option<&str>) -> Result<Self> {
         let pending = if let Some(address) = &options.server {
             Some(quick_play_server(
@@ -114,8 +119,8 @@ impl StartupMenu {
     fn languages(&self) -> Vec<horizon_client::lang::LanguageInfo> {
         match &self.source {
             Some(source) => horizon_client::lang::available(&[source]),
-            None => horizon_client::lang::available(&[&
-                horizon_assets::resource_source::ResourceSource::directory(self.root.clone()),
+            None => horizon_client::lang::available(&[
+                &horizon_assets::resource_source::ResourceSource::directory(self.root.clone()),
             ]),
         }
     }
@@ -507,6 +512,7 @@ pub(super) fn spawn_loader(
                     });
             let result = root
                 .and_then(|root| {
+                    let prepared = root.prepared().to_path_buf();
                     super::resource_load::load_resources_with_source(
                         root,
                         super::pack_finders::data_packs(&mod_sources),
@@ -518,13 +524,14 @@ pub(super) fn spawn_loader(
                         load_role,
                         &progress,
                         &mut |gui, root, source| {
-                            let _ = sender.send(LoaderMsg::Ui(
-                                gui,
-                                root.to_path_buf(),
-                                source.clone(),
-                            ));
+                            let _ =
+                                sender.send(LoaderMsg::Ui(gui, root.to_path_buf(), source.clone()));
                         },
                     )
+                    .map_err(|error| {
+                        horizon_client::mod_content::discard_if_named(&prepared, &error.to_string())
+                            .map_or(error, Into::into)
+                    })
                 })
                 .map(|mut loaded| {
                     loaded.pack_error = loaded.pack_error.or(pack_error);
@@ -1882,11 +1889,7 @@ mod tests {
         let vanilla = root.join("vanilla");
         let pack = root.join("pack");
         std::fs::create_dir_all(vanilla.join("assets/minecraft/lang")).unwrap();
-        std::fs::write(
-            vanilla.join("assets/minecraft/lang/en_us.json"),
-            "{}",
-        )
-        .unwrap();
+        std::fs::write(vanilla.join("assets/minecraft/lang/en_us.json"), "{}").unwrap();
         std::fs::create_dir_all(pack.join("assets/minecraft/lang")).unwrap();
         std::fs::write(pack.join("assets/minecraft/lang/xx_yy.json"), "{}").unwrap();
         std::fs::write(
@@ -1957,6 +1960,7 @@ mod tests {
             ui_at: None,
             title_drawn: false,
             menu: StartupMenu::default(),
+            device_recoveries: 0,
             error: None,
         }
     }
@@ -2276,7 +2280,11 @@ mod tests {
         let worker_root = root.clone();
         let worker = std::thread::spawn(move || {
             sender
-                .send(LoaderMsg::Ui(gui(&worker_root), worker_root.clone(), horizon_assets::resource_source::ResourceSource::directory(worker_root)))
+                .send(LoaderMsg::Ui(
+                    gui(&worker_root),
+                    worker_root.clone(),
+                    horizon_assets::resource_source::ResourceSource::directory(worker_root),
+                ))
                 .unwrap();
             published.send(()).unwrap();
             wait.recv().unwrap();
@@ -2301,7 +2309,11 @@ mod tests {
             options: Default::default(),
         };
         title.type_text("My world");
-        loading.set_ui(gui(&root), root.clone(), horizon_assets::resource_source::ResourceSource::directory(root));
+        loading.set_ui(
+            gui(&root),
+            root.clone(),
+            horizon_assets::resource_source::ResourceSource::directory(root),
+        );
         let action = loading.menu.title.as_ref().unwrap().create_action();
         loading.menu.queue_entry(action, "Player".into());
         assert!(
@@ -2404,10 +2416,8 @@ mod quirk_tests {
     /// where plain Ctrl would delete one character.
     #[test]
     fn a_word_modifier_backspace_deletes_the_word_on_the_title_search() {
-        let root = std::env::temp_dir().join(format!(
-            "horizon-editbox-quirk-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("horizon-editbox-quirk-{}", std::process::id()));
         let saves = root.join("saves");
         std::fs::create_dir_all(saves.join("World")).unwrap();
         crate::save::write_dat(

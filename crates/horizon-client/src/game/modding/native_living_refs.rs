@@ -577,11 +577,7 @@ impl Game<'_> {
                 .iter()
                 .find(|a| a.id == id)
                 .map(|a| a.health),
-            Target::Dragon(id) => self
-                .dragon
-                .as_ref()
-                .filter(|d| d.id == id)
-                .map(|d| d.health),
+            Target::Dragon(id) => self.dragon.get(id).map(|d| d.health),
             _ => None,
         }
     }
@@ -803,11 +799,8 @@ impl Game<'_> {
                 .cloned(),
             Target::Dragon(id) => self
                 .dragon
-                .as_ref()
-                .filter(|d| d.id == id)?
-                .equipment
-                .get(slot as usize)
-                .cloned(),
+                .get(id)
+                .and_then(|d| d.equipment.get(slot as usize).cloned()),
             _ => None,
         }
     }
@@ -849,8 +842,7 @@ impl Game<'_> {
             }
             Target::Dragon(id) => {
                 self.dragon
-                    .as_mut()
-                    .filter(|dragon| dragon.id == id)?
+                    .get_mut(id)?
                     .equipment
                     .set(slot as usize, updated);
             }
@@ -1022,7 +1014,7 @@ impl Game<'_> {
                 true
             }
             Target::Dragon(id) => {
-                let Some(dragon) = self.dragon.as_mut().filter(|d| d.id == id) else {
+                let Some(dragon) = self.dragon.get_mut(id) else {
                     return false;
                 };
                 let Some(old) = dragon
@@ -2388,11 +2380,20 @@ mod tests {
     fn enchantment_level_reads_a_mobs_worn_stack() {
         use horizon_client::mobs::Mob;
         super::super::native_entity_refs::tests::with_game(|game| {
-            let kind = game.res.mob_types().get("minecraft:zombie").unwrap().clone();
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
             game.mobs.push(Mob::new(31, kind, Vec3::ZERO, 0.0));
             let zombie = game.living(game.entity(31).unwrap()).unwrap();
             assert_eq!(
-                game.living_enchantment_level(zombie, EquipmentSlot::Feet, "minecraft:frost_walker"),
+                game.living_enchantment_level(
+                    zombie,
+                    EquipmentSlot::Feet,
+                    "minecraft:frost_walker"
+                ),
                 Some(0),
                 "an empty slot reads 0"
             );
@@ -2408,13 +2409,26 @@ mod tests {
                 Some(0)
             );
             assert_eq!(
-                game.living_enchantment_level(zombie, EquipmentSlot::Head, "minecraft:frost_walker"),
+                game.living_enchantment_level(
+                    zombie,
+                    EquipmentSlot::Head,
+                    "minecraft:frost_walker"
+                ),
                 Some(0)
             );
             // A loot table's enchanted boots live in the gear overlay of a plain stack.
-            let skeleton = game.res.mob_types().get("minecraft:skeleton").unwrap().clone();
+            let skeleton = game
+                .res
+                .mob_types()
+                .get("minecraft:skeleton")
+                .unwrap()
+                .clone();
             let mut mob = Mob::new(32, skeleton, Vec3::ZERO, 0.0);
-            horizon_client::mobs::finalize::set_item(&mut mob, horizon_client::mobs::finalize::FEET, "minecraft:iron_boots");
+            horizon_client::mobs::finalize::set_item(
+                &mut mob,
+                horizon_client::mobs::finalize::FEET,
+                "minecraft:iron_boots",
+            );
             horizon_client::mobs::finalize::set_slot_enchantments(
                 &mut mob,
                 horizon_client::mobs::finalize::FEET,
@@ -2957,19 +2971,19 @@ mod tests {
         use horizon_client::motion::PlayerMotion;
         use mod_api::Host;
         super::super::native_entity_refs::tests::with_game(|game| {
-            // Two zombies an arm's length apart, and one a stride away.
-            let zombie = game
+            // Two piglins an arm's length apart, and one a stride away.
+            let piglin = game
                 .res
                 .mob_types()
-                .get("minecraft:zombie")
+                .get("minecraft:piglin")
                 .unwrap()
                 .clone();
             game.mobs
-                .push(Mob::new(30, zombie.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0));
+                .push(Mob::new(30, piglin.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0));
             game.mobs
-                .push(Mob::new(31, zombie.clone(), Vec3::new(1.5, 64.0, 0.5), 0.0));
+                .push(Mob::new(31, piglin.clone(), Vec3::new(1.5, 64.0, 0.5), 0.0));
             game.mobs
-                .push(Mob::new(32, zombie, Vec3::new(5.5, 64.0, 0.5), 0.0));
+                .push(Mob::new(32, piglin, Vec3::new(5.5, 64.0, 0.5), 0.0));
             let near = game.living(game.entity(30).unwrap()).unwrap();
             let beside = game.entity(31).unwrap();
             let far = game.entity(32).unwrap();
@@ -3010,7 +3024,7 @@ mod tests {
 
             // The melee goal's own reach: beside it, yes; a stride away, no.
             // The freeze tick's decision, and a freeze-immune wearable on it.
-            // The air tick's gate: a zombie drowns.
+            // The air tick's gate: a piglin drowns.
             {
                 let host: &dyn Host = game;
                 assert_eq!(near.in_melee_range(host, beside), Some(true));

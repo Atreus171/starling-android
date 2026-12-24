@@ -30,9 +30,12 @@ pub use crate::world::HealthRules;
 mod accepted_hit;
 mod attack;
 mod hit_attempt;
+mod hit_writes;
 mod living_body;
 pub use accepted_hit::AcceptedHit;
 pub use attack::{damage_type, melee, mob_source, source_damage_type};
+pub use hit_writes::HitWrite;
+use hit_writes::HitWriteQueue;
 pub use living_body::{LiveEntityView, LivingBody, PlayerBody, PlayerHitExtra, SimpleBody};
 /// What `LivingEntity.hurtServer` is about to hurt, for [`DamageHooks::incoming`], or
 /// `LivingEntity.knockback` to push, for [`DamageHooks::knockback`]: the entity and the
@@ -147,12 +150,16 @@ pub struct DamageLevel<'a> {
     causing_body: Option<LivingBody<'a>>,
     /// Extra player fields (effects, hands, UUID, attachments) lent during a player hit.
     player_extra: Option<PlayerHitExtra<'a>>,
-    /// The hurt entity's read-only snapshot (`LevelHost::hit_entity`), only ever for one
+    /// The hurt entity's read-only snapshot (`LevelRandomHost::hit_entity`), only ever for one
     /// `living_incoming_damage` call: set on the level [`Self::incoming_canceled`] lends that
     /// hook, or by a player's or the dragon's site ([`Self::set_hit_entity`]) just before that
     /// call takes it. No reborrow copies it, so no other hook, block callback or later hit on
     /// a long-lived level (the mob tick's) reads it.
     hit_entity: Option<mod_api::HitEntity>,
+    /// What the damage hooks of this hit wrote, until its site takes it.
+    hit_writes: HitWriteQueue<'a>,
+    /// Whether the hook this level is lent to may write: one whose site takes `hit_writes`.
+    writable: bool,
 }
 impl<'a> DamageLevel<'a> {
     /// The level of `world`, whose blocks `registry` names.
@@ -193,6 +200,8 @@ impl<'a> DamageLevel<'a> {
             causing_body: None,
             player_extra: None,
             hit_entity: None,
+            hit_writes: HitWriteQueue::default(),
+            writable: false,
         }
     }
     /// The level of `world`, with the random and attachments `lent` took out of it.
@@ -225,6 +234,8 @@ impl<'a> DamageLevel<'a> {
             causing_body: None,
             player_extra: None,
             hit_entity: None,
+            hit_writes: HitWriteQueue::default(),
+            writable: false,
         }
     }
     /// A hookless level over `world` using `random`, for parallel mob lanes that run only while
@@ -260,6 +271,8 @@ impl<'a> DamageLevel<'a> {
             causing_body: None,
             player_extra: None,
             hit_entity: None,
+            hit_writes: HitWriteQueue::default(),
+            writable: false,
         }
     }
     /// The same level, for a shorter borrow. It carries no hurt-entity snapshot: that is
@@ -286,6 +299,8 @@ impl<'a> DamageLevel<'a> {
             causing_body: self.causing_body,
             player_extra: self.player_extra,
             hit_entity: None,
+            hit_writes: HitWriteQueue::Lent(self.hit_writes.queue()),
+            writable: self.writable,
         }
     }
     /// The same level with a task-local random, retaining its typed hook and attachment context
@@ -315,6 +330,8 @@ impl<'a> DamageLevel<'a> {
             causing_body: self.causing_body,
             player_extra: self.player_extra,
             hit_entity: None,
+            hit_writes: HitWriteQueue::Lent(self.hit_writes.queue()),
+            writable: self.writable,
         }
     }
     /// Runs `push` as the short entry of `LivingEntity.knockback` (power and direction), which
@@ -489,11 +506,29 @@ impl<'a> DamageLevel<'a> {
             Hurting::Mob(mob, _) => Some(mob.hit_entity()),
             _ => supplied,
         };
-        let mut level = self.reborrow();
+        let mut level = self.writable_reborrow();
         level.hit_entity = snapshot;
         hook(level, hurting, victim, container)
     }
-    /// The hurt entity's read-only snapshot (`LevelHost::hit_entity`): on the level lent to
+    /// [`Self::reborrow`] for a hook that may write to the hit.
+    fn writable_reborrow(&mut self) -> DamageLevel<'_> {
+        let mut level = self.reborrow();
+        level.writable = !level.client_side;
+        level
+    }
+    /// Whether the hook this level is lent to may write to the hit.
+    pub fn hit_writable(&self) -> bool {
+        self.writable
+    }
+    /// Keep a hook's write for the hit's site ([`Self::take_hit_writes`]).
+    pub fn queue_hit_write(&self, write: HitWrite) {
+        self.hit_writes.queue().borrow_mut().push(write);
+    }
+    /// The writes queued on this level and on its reborrows since the last call, in order.
+    pub fn take_hit_writes(&self) -> Vec<HitWrite> {
+        std::mem::take(&mut *self.hit_writes.queue().borrow_mut())
+    }
+    /// The hurt entity's read-only snapshot (`LevelRandomHost::hit_entity`): on the level lent to
     /// `living_incoming_damage` for its one call, and on a site's level between
     /// [`Self::set_hit_entity`] and the [`Self::incoming_canceled`] that takes it. None on
     /// every other level, so every other hook reads none.
@@ -518,13 +553,13 @@ impl<'a> DamageLevel<'a> {
     /// `LivingDamageEvent.Pre` of the hit on `hurting` ([`DamageHooks::pre`]; nothing without it).
     pub fn damage_pre(&mut self, hurting: Hurting<'_>, container: &mut DamageContainer) {
         if let Some(hook) = self.hooks.pre {
-            hook(self.reborrow(), hurting, container);
+            hook(self.writable_reborrow(), hurting, container);
         }
     }
     /// `LivingDamageEvent.Post` of the hit on `hurting` ([`DamageHooks::post`]; nothing without it).
     pub fn damage_post(&mut self, hurting: Hurting<'_>, container: &DamageContainer) {
         if let Some(hook) = self.hooks.post {
-            hook(self.reborrow(), hurting, container);
+            hook(self.writable_reborrow(), hurting, container);
         }
     }
 }
@@ -665,7 +700,7 @@ impl DamageLevel<'_> {
         let mut block = vanilla;
         if let Some(hook) = self.hooks.shield {
             hook(
-                self.reborrow(),
+                self.writable_reborrow(),
                 hurting,
                 damage,
                 vanilla.blocked,
@@ -1013,6 +1048,9 @@ pub struct PlayerHealth {
     pub indicated_dir: Option<f32>,
     pub dead: bool,
     pub sync_velocity: bool,
+    /// A damage hook wrote the velocity since a server player's turn began (`apply_hit_writes`):
+    /// that write is what the turn travels with and tells the client.
+    pub velocity_written: bool,
     pub game_time: i64,
     pub tick_count: i32,
     /// A death-protection item (totem) is in either hand.
@@ -1024,6 +1062,9 @@ pub struct PlayerHealth {
     /// A non-hand death-protection stack supplied by `living_death_protection` when neither hand
     /// held one; carried into `apply_totem` instead of consuming a hand slot.
     pub totem_item: Option<crate::items::ItemStack>,
+    /// What damage hooks wrote to anything but this player's own body, for the game to do once
+    /// the hit is over (`Game::apply_player_hit_writes`).
+    pub hit_writes: Vec<HitWrite>,
 }
 impl PlayerHealth {
     pub fn new(resources: &HealthResources, attributes: &mut Attributes) -> Result<Self> {
@@ -1066,6 +1107,7 @@ impl PlayerHealth {
                 last_stamp: 0,
             },
             accepted_hit: None,
+            hit_writes: Vec::new(),
             permanently_invulnerable: false,
             invulnerable_time: 0,
             hurt_animation_time: 0,
@@ -1073,6 +1115,7 @@ impl PlayerHealth {
             indicated_dir: None,
             dead: false,
             sync_velocity: false,
+            velocity_written: false,
             game_time: 0,
             tick_count: 0,
             totem_ready: false,
@@ -1170,7 +1213,7 @@ impl PlayerMotion {
         }
     }
     /// The hurt entity's read-only snapshot for a damage hook's level host
-    /// (`LevelHost::hit_entity`): the player's id, position, health, maximum health,
+    /// (`LevelRandomHost::hit_entity`): the player's id, position, health, maximum health,
     /// absorption and whether it is alive. None only when the player has no
     /// maximum-health attribute. The maximum health is computed even when its instance
     /// is dirty, without clearing the dirty flag or updating its cache.
@@ -1317,6 +1360,7 @@ impl PlayerMotion {
             canceled: false,
             dealt: 0.0,
             shoulders_to_remove: false,
+            stopped_sleeping: false,
         };
         if self.client_side {
             return Ok(hit);
@@ -1540,6 +1584,7 @@ impl PlayerMotion {
             canceled: hit.canceled,
             dealt: hit.dealt,
             shoulders_to_remove: hit.shoulders_to_remove,
+            stopped_sleeping: false,
         };
         let result = run(
             &mut ServerPlayerCombat::new(
@@ -1564,6 +1609,13 @@ impl PlayerMotion {
         hit.canceled = environment.canceled;
         hit.dealt = environment.dealt;
         hit.shoulders_to_remove = environment.shoulders_to_remove;
+        // Standing up beside the bed is the game's: it has the level.
+        if environment.stopped_sleeping && self.sleeping {
+            hit.stopped_sleeping = true;
+            self.wake_pending = true;
+        }
+        // The two halves of a hit may run on levels of their own: take each one's writes.
+        self.apply_hit_writes(level);
         Ok(result)
     }
     /// Whether `set_health(value, false)` would change nothing: the health already holds exactly `value`
@@ -1679,6 +1731,8 @@ pub(crate) struct Environment<'a> {
     /// Set when the hit reaches `removeEntitiesOnShoulder`: the shoulder
     /// compounds live in the game, which respawns them at that step.
     pub(crate) shoulders_to_remove: bool,
+    /// The hit reached `LivingEntity.stopSleeping`, asleep or not.
+    pub(crate) stopped_sleeping: bool,
 }
 /// A hit on a player stopped at `hurtHelmet` ([`PlayerMotion::start_hurt`]): the hit's own
 /// state, which borrows nothing, so the game can run the helmet's wear on its real host.
@@ -1724,11 +1778,17 @@ pub struct PausedHurt {
     /// `Player.hurtServer` reached `removeEntitiesOnShoulder` (offset 48):
     /// the game takes the shoulder parrots off at that step.
     shoulders_to_remove: bool,
+    /// `LivingEntity.hurtServer` reached `stopSleeping` on a sleeper.
+    stopped_sleeping: bool,
 }
 impl PausedHurt {
     /// What `hurtHelmet` is given, if this hit wears the helmet.
     pub fn helmet_damage(&self) -> Option<f32> {
         self.pending.as_ref()?.helmet_damage()
+    }
+    /// Whether the hit got the player out of bed (`LivingEntity.stopSleeping`).
+    pub fn stopped_sleeping(&self) -> bool {
+        self.stopped_sleeping
     }
     /// Whether the hit reached `Player.removeEntitiesOnShoulder`.
     pub fn shoulders_to_remove(&self) -> bool {
@@ -2199,9 +2259,11 @@ impl HurtWorld for Environment<'_> {
         Ok(canceled)
     }
     fn sleeping(&mut self, _: &mut State) -> io::Result<bool> {
-        Ok(false)
+        // Only the body knows; it drops the answer for a player who is up.
+        Ok(true)
     }
     fn stop_sleeping(&mut self, _: &mut State) -> io::Result<()> {
+        self.stopped_sleeping = true;
         Ok(())
     }
     fn use_item(&mut self, _: &mut State) -> io::Result<()> {

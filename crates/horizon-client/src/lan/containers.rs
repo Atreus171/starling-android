@@ -226,7 +226,7 @@ impl Hub {
         for g in self
             .guests
             .iter()
-            .filter(|g| self.here(g) && g.tracker.is_tracking(id))
+            .filter(|g| self.watches(g) && g.tracker.is_tracking(id))
         {
             g.sender.send(body.clone());
         }
@@ -242,7 +242,8 @@ impl Hub {
     fn send_to_tracking_and_self_if(&self, id: i32, packet: &C, eligible: impl Fn(u32) -> bool) {
         let body = packet.encode();
         for g in self.guests.iter().filter(|g| {
-            self.here(g) && (g.entity_id == id || g.tracker.is_tracking(id)) && eligible(g.conn)
+            (self.watches(g) && g.tracker.is_tracking(id) || self.here(g) && g.entity_id == id)
+                && eligible(g.conn)
         }) {
             g.sender.send(body.clone());
         }
@@ -1128,12 +1129,12 @@ impl Hub {
         world: &World,
         vehicle_uuid: impl Fn(u32) -> Option<u128>,
     ) -> ((Vec<ItemStack>, Vec<usize>), Option<ObservedClick>) {
-        let Some(shared) = self.provenance.clone() else {
+        let Some(shared) = self.provenance_shared() else {
             return (self.run_click(prepared, p, rules), None);
         };
-        let observer = shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(observer) = shared.lock() else {
+            return (self.run_click(prepared, p, rules), None);
+        };
         if p.input == menu::input::QUICK_CRAFT && p.button & 3 != 2 {
             return (self.run_click(prepared, p, rules), None);
         }
@@ -1203,9 +1204,9 @@ impl Hub {
         drop(observer);
         // The same shared host as `observer` above (the server's, also a region's): hygiene mints
         // and rekeys here, under its lock, and the view borrows it until `finish` below.
-        let mut observer = shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut observer) = shared.lock() else {
+            return (outcome, None);
+        };
         let mut after = observer.hygiene_and_collect(&max);
         self.guests
             .update(prepared.i, |g| visit(&mut after, g, prepared));

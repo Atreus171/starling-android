@@ -645,6 +645,27 @@ fn validate_pack_entry(dir: &str, value: &mut Value) -> Result<(), String> {
     }
 }
 
+/// Whether [`check_alone`] knows the registry folder `dir`.
+pub(crate) fn checked_alone(dir: &str) -> bool {
+    matches!(dir, "damage_type" | "worldgen/biome")
+        || world::KINDS.contains(&dir)
+        || (PACK_REGISTRIES.iter()).any(|key| key.strip_prefix("minecraft:") == Some(dir))
+}
+
+/// Why the load of the registry folder `dir` refuses the definition in `bytes` whatever else is
+/// loaded.
+pub(crate) fn check_alone(dir: &str, id: &str, bytes: &[u8]) -> Result<(), String> {
+    if dir == "damage_type" {
+        // Its parser takes numbers a `Value` can't hold.
+        return match horizon_world::damage_source::Definition::from_json(id, bytes) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
+    }
+    let mut value = serde_json::from_slice::<Value>(bytes).map_err(|error| error.to_string())?;
+    validate_pack_entry(dir, &mut value)
+}
+
 /// A synchronized registry's entries from the world's data packs (`<dir>/`
 /// files, the top pack's for each id) over the game's own. Each entry is
 /// ((namespace, path), JSON, from a pack); `file_order` sorts them.
@@ -1077,8 +1098,14 @@ impl SyncData {
                             continue;
                         }
                     };
-                    let conditions = serde_json::json!({ "neoforge:conditions": conditions.unwrap_or(Value::Null) });
-                    if !overlay.conditions.allows_id(&conditions, path, &id) {
+                    // A file without conditions always loads; `null` in their place would refuse it.
+                    if let Some(conditions) = conditions
+                        && !overlay.conditions.allows_id(
+                            &serde_json::json!({ "neoforge:conditions": conditions }),
+                            path,
+                            &id,
+                        )
+                    {
                         continue;
                     }
                     let definition =
@@ -2923,6 +2950,45 @@ mod tests {
                 serde_json::json!([{"text":"hi"}, {"text":"Red"}, {"text":"Alice"}])
             );
         }
+    }
+
+    #[test]
+    fn damage_types_are_sent_unless_their_load_conditions_refuse_them() {
+        use horizon_world::loot::PackOverlay;
+        let root = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            ("registries.json", "{}"),
+            ("items.json", "{}"),
+            (
+                "data/minecraft/damage_type/plain.json",
+                r#"{"message_id":"plain","scaling":"never","exhaustion":0.1}"#,
+            ),
+        ] {
+            let file = root.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        std::fs::create_dir_all(root.path().join("data/minecraft/recipe")).unwrap();
+        let conditional = |name: &str, condition: &str| {
+            let file = format!(
+                r#"{{"message_id":"m","scaling":"never","exhaustion":0,"neoforge:conditions":[{{"type":"{condition}"}}]}}"#
+            );
+            (format!("damage_type/test:{name}"), vec![file.into_bytes()])
+        };
+        let files = [
+            conditional("allowed", "neoforge:true"),
+            conditional("refused", "neoforge:false"),
+        ];
+        let sync = SyncData::load(
+            root.path(),
+            &PackOverlay::new(&files),
+            &horizon_world::item_defaults::read(root.path()).unwrap(),
+            &crate::crafting::ResolvedSources::default(),
+        )
+        .unwrap();
+        let sent = ["minecraft:plain", "test:allowed", "test:refused"]
+            .map(|name| sync.id("minecraft:damage_type", name).is_some());
+        assert_eq!(sent, [true, true, false]);
     }
 
     #[test]

@@ -789,11 +789,7 @@ impl Game<'_> {
                 .eyes_tracked()
                 .find(|e| e.0 == id)
                 .map(|(_, [x, y, z], _, _)| Vec3::new(x, y, z)),
-            "minecraft:ender_dragon" => self
-                .dragon
-                .as_ref()
-                .filter(|d| d.id == id)
-                .map(|d| d.position),
+            "minecraft:ender_dragon" => self.dragon.get(id).map(|d| d.position),
             _ => self
                 .potions
                 .thrown
@@ -1517,6 +1513,8 @@ mod tests {
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_logged_in_client(|game| {
+                // The login made the player.
+                events.lock().unwrap().clear();
                 let pkt = add_entity_packet(game, 50, "minecraft:cow", [2.0, 65.0, 2.0]);
                 game.handle_packet(pkt).unwrap();
                 assert_eq!(
@@ -1660,6 +1658,7 @@ mod tests {
         let (_, mods) = grow_listener();
         mod_platform::testing::with_mods(mods, || {
             with_logged_in_client(|game| {
+                game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
                 // Boat
                 let boat_pkt = add_entity_packet(game, 60, "minecraft:oak_boat", [2.0, 65.0, 0.0]);
                 game.handle_packet(boat_pkt).unwrap();
@@ -1959,6 +1958,7 @@ mod tests {
                     fall_distance: 0.0,
                     on_ground: false,
                     stuck: Vec3::ZERO,
+                    touched_water: false,
                     damage: Default::default(),
                     saved: None,
                     support: Default::default(),

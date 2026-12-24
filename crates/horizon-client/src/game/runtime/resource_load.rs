@@ -687,6 +687,10 @@ pub(super) fn load_resources_with_source(
         &horizon_assets::resource_source::ResourceSource,
     ),
 ) -> Result<Loaded> {
+    // Another test's first `Game::new` would otherwise install the runtime, and move the
+    // phase to thread storage, while this load holds a phase guard.
+    #[cfg(test)]
+    super::Game::initialize_mod_runtime_for_tests();
     let load_role: mods::LoadRole = role.into();
     let role = load_role.execution;
     let mut root = resolved.prepared().to_path_buf();
@@ -786,6 +790,8 @@ pub(super) fn load_resources_with_source(
             (_, Err(e)) => return Err(e.into()),
             (Err(e), Ok(Ok(_))) => return Err(e),
         };
+        let failure = horizon_client::mod_content::discard_if_named(resolved.prepared(), &failure)
+            .unwrap_or(failure);
         log::warn!(
             "Horizon: resource packs failed to load ({failure}); using the default resources"
         );
@@ -981,7 +987,11 @@ pub(super) fn load_resources_with_source(
                     started,
                     true,
                 )
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| {
+                    let error = error.to_string();
+                    horizon_client::mod_content::discard_if_named(resource_root.prepared(), &error)
+                        .unwrap_or(error)
+                })?;
                 resources
                     .rest
                     .set(rest)

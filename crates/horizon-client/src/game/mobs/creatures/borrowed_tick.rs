@@ -235,6 +235,7 @@ impl Game<'_> {
             self.leash_boats
                 .extend(self.boats.iter().map(super::super::boat_leads::boat_state));
             self.stand_targets = self.armor_stand_targets();
+            self.solid_general_entities = self.collidable_general_entities();
             // Every mob of the pass has ticked (or none was ever there): the loan
             // below would be built for no mob, so an empty level skips it.
             if cursor < original_len {
@@ -608,6 +609,34 @@ impl Game<'_> {
                         retry_rider = Some(m.id);
                         break;
                     }
+                    // In the tick list but past the simulation distance: `ServerLevel.tick`
+                    // runs `checkDespawn`, then `inEntityTickingRange` skips the tick (#20587).
+                    // It reads no local difficulty, only whether the world is peaceful.
+                    if !resuming && !ticking(bx, bz) {
+                        // The next ticking mob samples its chunk again, as after
+                        // any change of chunk.
+                        cached_difficulty = None;
+                        let peaceful = self.world.health_rules.difficulty
+                            == horizon_world::food::Difficulty::Peaceful;
+                        if horizon_client::mobs::ai::despawn_check(
+                            m,
+                            &base,
+                            nearest_player,
+                            peaceful,
+                        ) {
+                            keep[slot] = true;
+                        } else {
+                            keep[slot] = false;
+                            died.remove(&m.id);
+                            player_credit.remove(&m.id);
+                            village.mark(slot, &snapshot[slot], &snapshot[slot]);
+                            snapshot[slot].alive = false;
+                            snapshot[slot].removed = true;
+                        }
+                        m.despawn = mod_api::Despawn::default();
+                        cursor += 1;
+                        continue;
+                    }
                     // getCurrentDifficultyAt(blockPosition()): the mob's own chunk,
                     // not the local player's (a server thread has no player).
                     let chunk_key = (bx >> 4, bz >> 4);
@@ -640,32 +669,8 @@ impl Game<'_> {
                             difficulty
                         }
                     };
-                    // In the tick list but past the simulation distance: `ServerLevel.tick`
-                    // runs `checkDespawn`, then `inEntityTickingRange` skips the tick (#20587).
-                    if !resuming && !ticking(bx, bz) {
-                        let w = MobWorld {
-                            others: snapshot.as_slice(),
-                            difficulty,
-                            nearest_player,
-                            ..base.clone()
-                        };
-                        if horizon_client::mobs::ai::despawn_check(m, &w) {
-                            keep[slot] = true;
-                        } else {
-                            keep[slot] = false;
-                            died.remove(&m.id);
-                            village.mark(slot, &snapshot[slot], &snapshot[slot]);
-                            snapshot[slot].alive = false;
-                            snapshot[slot].removed = true;
-                        }
-                        m.despawn = mod_api::Despawn::default();
-                        cursor += 1;
-                        continue;
-                    }
                     horizon_client::mobs::apply_mob_pushes(m, &mut pushes);
-                    if !resuming
-                        && let Some((id, _)) = mobs[i].last_hurt_mob
-                    {
+                    if !resuming && let Some((id, _)) = mobs[i].last_hurt_mob {
                         // LivingEntity.baseTick: lastHurtMob is a live object,
                         // not the selected opponent or the last damage source.
                         // Check the live mob list rather than the tick-start
@@ -750,6 +755,7 @@ impl Game<'_> {
                         player_selection: tick_selection,
                         teams: std::sync::Arc::clone(&base.teams),
                         section_writer: None,
+                        dragons: base.dragons.clone(),
                         ..base
                     };
                     w.section_writer = live_section_observer.clone();
@@ -1531,6 +1537,58 @@ mod hoglin_routing_tests {
 #[cfg(test)]
 #[path = "alert_routing_tests.rs"]
 mod alert_routing_tests;
+
+#[cfg(test)]
+mod weapon_guest_routing_tests {
+    use super::*;
+
+    /// A guest-targeted blow's `MaceHurtEnemyIfHit` and `PostPiercingAttack`
+    /// run in that guest's turn, after the guest blow read the weapon (the
+    /// post-piercing wear must not break a nearly spent Lunge spear first);
+    /// mob-targeted ones stay in the normal batch.
+    #[test]
+    fn mace_and_post_piercing_follow_the_guests_blow() {
+        let smash = |target: Who| MobEvent::MaceHurtEnemyIfHit {
+            attacker: 9000,
+            target,
+            fall: 2.0,
+            impact: [0.0, 64.0, 0.0],
+            fall_velocity_y: -0.5,
+            prev_impulse: None,
+            prev_grace: 0,
+        };
+        let mut events = vec![
+            smash(Who::Player),
+            MobEvent::PostPiercingAttack {
+                attacker: 9000,
+                player_target: true,
+            },
+            smash(Who::Mob(7)),
+            MobEvent::PostPiercingAttack {
+                attacker: 9000,
+                player_target: false,
+            },
+        ];
+        let mut guests = Vec::new();
+        route_player_events(&mut events, 0, Some(12), &[], &mut guests, 9000);
+        assert_eq!(guests.len(), 2, "the guest-targeted pair routes out");
+        assert!(matches!(
+            guests[0].2,
+            MobEvent::MaceHurtEnemyIfHit {
+                target: Who::Player,
+                ..
+            }
+        ));
+        assert!(matches!(
+            guests[1].2,
+            MobEvent::PostPiercingAttack {
+                player_target: true,
+                ..
+            }
+        ));
+        assert_eq!(events.len(), 2, "the mob-targeted pair stays put");
+    }
+}
 
 #[cfg(test)]
 #[path = "mob_tick_access_tests.rs"]

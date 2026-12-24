@@ -86,9 +86,14 @@ fn id(game: &Game<'_>, n: i32) -> Option<u32> {
         .iter()
         .find_map(|(&id, &u)| (u == [161, 26, 3, n] && game.passenger_present(id)).then_some(id))
 }
+/// The passengers' UUIDs; a missing mod's record is kept as it came, here without one.
 fn child_uuids(tag: &Tag) -> Vec<i32> {
     match tag.get("Passengers") {
-        Some(Tag::List(v)) => v.iter().map(|t| entity_nbt::uuid(t).unwrap()[3]).collect(),
+        Some(Tag::List(v)) => v
+            .iter()
+            .filter(|t| entity_nbt::kind(t).as_deref() != Some("missing:entity"))
+            .map(|t| entity_nbt::uuid(t).unwrap()[3])
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -271,14 +276,15 @@ fn nested_nonmob_tree_dismount_remove_and_root_vehicle() {
         assert_eq!(g.passenger_vehicle(item), Some(stand));
         let body = g.vehicle_tree_nbt(root).unwrap();
         assert_eq!(child_uuids(&body), vec![701, 703]);
+        let Some(Tag::List(children)) = body.get("Passengers") else {
+            panic!("children")
+        };
+        assert_eq!(child_uuids(&children[0]), vec![702]);
+        // The missing mod's rider keeps its place in the tree.
+        assert_eq!(children.len(), 3);
         assert_eq!(
-            child_uuids({
-                let Some(Tag::List(children)) = body.get("Passengers") else {
-                    panic!("children")
-                };
-                &children[0]
-            }),
-            vec![702]
+            entity_nbt::kind(&children[1]).as_deref(),
+            Some("missing:entity")
         );
         let (wrapper, parent, attach) = g.parent_vehicle_tag(Some(stand), &[]).unwrap();
         assert_eq!(parent, root);
@@ -358,10 +364,8 @@ fn a_saved_vehicle_without_its_attach_discards_the_spawned_tree() {
         );
         assert!(g.score.board.players_team(&root_holder).is_some());
         // Attach 699 is in neither the root (700) nor its passengers.
-        let saved_player = Tag::compound([(
-            "RootVehicle",
-            root_vehicle_tag([161, 26, 3, 699], body),
-        )]);
+        let saved_player =
+            Tag::compound([("RootVehicle", root_vehicle_tag([161, 26, 3, 699], body))]);
         match g.restore_saved_vehicle([161, 26, 3, 699], Some(&saved_player)) {
             crate::game::persist::SavedVehicle::Discarded => {}
             other => panic!("the attachless tree is discarded: {other:?}"),
@@ -398,10 +402,8 @@ fn a_saved_vehicle_already_in_the_world_without_its_attach_is_retried_not_discar
         let body = g.vehicle_tree_nbt(root).unwrap();
         // Attach 709 is in neither the root (710) nor its passenger, and
         // the tree stays in the world: this restore spawned nothing.
-        let saved_player = Tag::compound([(
-            "RootVehicle",
-            root_vehicle_tag([161, 26, 3, 709], body),
-        )]);
+        let saved_player =
+            Tag::compound([("RootVehicle", root_vehicle_tag([161, 26, 3, 709], body))]);
         match g.restore_saved_vehicle([161, 26, 3, 709], Some(&saved_player)) {
             crate::game::persist::SavedVehicle::Retry => {}
             other => panic!("the pre-existing attachless tree is retried: {other:?}"),

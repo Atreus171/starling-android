@@ -426,6 +426,36 @@ impl Game<'_> {
         )
     }
 
+    /// The starts chunk `chunk` refers to (`LevelChunk.getAllReferences`), with their pieces as
+    /// a save writes them, under the limits of `level_structures_at`.
+    pub(super) fn level_structure_starts(
+        &self,
+        level: LevelRef,
+        chunk: [i32; 2],
+    ) -> Option<Vec<mod_api::StructureStartAt>> {
+        let world = self.native_level_world(level)?;
+        let locator = || {
+            if level.dimension() == self.dim.key() {
+                self.end.locator()
+            } else {
+                self.levels.parked_locator_of(level.dimension_id())
+            }
+        };
+        Some(
+            super::structures::cached_starts_of_chunk(world, &locator, chunk)?
+                .into_iter()
+                .map(|start| {
+                    let pieces = start.pieces.iter().filter_map(|p| p.save()).collect();
+                    mod_api::StructureStartAt::new(
+                        start.name.clone(),
+                        [start.chunk.x, start.chunk.z],
+                        pieces,
+                    )
+                })
+                .collect(),
+        )
+    }
+
     /// `LevelReader.getBiome`: the noise cell selected by this level's BiomeManager zoom.
     /// Unlike a generating server query, an absent selected column returns None.
     fn native_read_biome(&self, level: LevelRef, pos: [i32; 3]) -> Option<String> {
@@ -443,11 +473,11 @@ impl Game<'_> {
         zoomed: bool,
     ) -> Option<u16> {
         let world = self.native_level_read_world(level)?;
-        // A 26.4 server's columns hold a biome per block, zoomed already: the block's, or for the noise
+        // A 26.4 server's sections hold a biome per block: the block's, or for the noise
         // biome its quart cell's centre block (`chunk::noise_biomes_of`).
         let chunk_here = world.chunks.get(&(pos[0] >> 4, pos[2] >> 4));
         if let Some(chunk) = chunk_here
-            && chunk.block_biomes()
+            && chunk.block_biomes_at_y(pos[1])
         {
             let y = pos[1].clamp(world.shape.min_y, world.shape.max_y() - 1);
             let at = [pos[0], y, pos[2]];
@@ -462,11 +492,8 @@ impl Game<'_> {
             };
             if let Some(chunk) = chunk_here
                 && horizon_core::biome::BiomeZoom::stays_in_column(block_pos(pos))
-                && let Some(biome) = chunk.uniform_zoomed_biome_y(
-                    pos[1],
-                    world.shape.min_y,
-                    world.shape.max_y() - 1,
-                )
+                && let Some(biome) =
+                    chunk.uniform_zoomed_biome_y(pos[1], world.shape.min_y, world.shape.max_y() - 1)
             {
                 return Some(biome);
             }
@@ -847,7 +874,10 @@ impl Game<'_> {
     pub(super) fn chunk_forced(&self, chunk: ChunkRef) -> Option<bool> {
         let [x, z] = chunk.pos();
         // Kept by stored chunk: a chunk named at any alias is forced as its stored one is.
-        Some(self.native_level_streaming(chunk.level())?.is_commanded(x, z))
+        Some(
+            self.native_level_streaming(chunk.level())?
+                .is_commanded(x, z),
+        )
     }
     /// `/forceload add` or `remove` of one chunk (`ServerLevel.setChunkForced`):
     /// true when the forced set changed. A forced chunk is kept loaded and
@@ -903,8 +933,10 @@ impl Game<'_> {
             }
         }
         for ticket in loaded {
-            let footprint = TicketController::from_slot(ticket.controller)
-                .map_or(mod_api::TicketFootprint::Vanilla, TicketController::footprint);
+            let footprint = TicketController::from_slot(ticket.controller).map_or(
+                mod_api::TicketFootprint::Vanilla,
+                TicketController::footprint,
+            );
             self.streaming.set_mod_forced(ticket, footprint, true);
         }
     }
@@ -1098,8 +1130,8 @@ impl Game<'_> {
             point: hit.point,
             inside: hit.inside,
         };
-        let (state, sound, loot, durability, particle, .., update_from_neighbors) =
-            self.block_transform_in(
+        let (state, sound, loot, durability, particle, .., update_from_neighbors) = self
+            .block_transform_in(
                 stack,
                 &hit,
                 super::TransformContext {
@@ -1126,9 +1158,12 @@ impl Game<'_> {
                 random: horizon_core::random::LegacyRandom::new(0),
             };
             let mut ticks = horizon_world::level::Ticks::default();
-            self.res
-                .behaviours()
-                .update_from_neighbour_shapes(&mut view, &mut ticks, block_pos(pos), state)
+            self.res.behaviours().update_from_neighbour_shapes(
+                &mut view,
+                &mut ticks,
+                block_pos(pos),
+                state,
+            )
         } else {
             state
         };
@@ -1285,14 +1320,17 @@ impl Game<'_> {
     /// not conduct, which the state's static flag alone cannot say. The flag
     /// answers where the level has no handle or the chunk is not held.
     pub(in crate::game) fn own_block_conducts_redstone(&self, pos: [i32; 3]) -> bool {
-        let flag = self.res.behaviours().facts(self.world.block(pos[0], pos[1], pos[2])).flags
+        let flag = self
+            .res
+            .behaviours()
+            .facts(self.world.block(pos[0], pos[1], pos[2]))
+            .flags
             & horizon_world::level::data::state_flags::CONDUCTOR
             != 0;
         let Some(level) = self.level(self.dim.id()) else {
             return flag;
         };
-        self.level_is_redstone_conductor(level, pos)
-            .unwrap_or(flag)
+        self.level_is_redstone_conductor(level, pos).unwrap_or(flag)
     }
     /// Validate `level`, `pos` and `state` for a read-only block query on either side,
     /// guarding against nested queries.
@@ -4325,6 +4363,7 @@ mod tests {
         use std::sync::Arc;
 
         with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
             let loot = horizon_world::loot::LootData::load(
                 &game.options.resources,
                 &Default::default(),
@@ -4430,6 +4469,7 @@ mod tests {
         use std::sync::Arc;
 
         with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
@@ -4511,6 +4551,7 @@ mod tests {
         }
 
         with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
@@ -5258,6 +5299,70 @@ mod environment_read_tests {
                 None,
                 "references nothing locates are unknown"
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn structure_starts_gives_the_starts_a_chunk_refers_to_with_their_pieces() {
+        use mod_api::StructureSearch;
+
+        with_game(|game| {
+            let terrain = terrain_locator(game, 12345, "minecraft:overworld");
+            game.end.set_locator(Some(terrain.clone()));
+            let overworld = game.level("minecraft:overworld").unwrap();
+            let village = "minecraft:village_plains";
+            let found = overworld
+                .find_nearest_structure(game, village, StructureSearch::new([0, 64, 0], 100))
+                .expect("seed 12345 has a plains village");
+            let home = (found.position[0] >> 4, found.position[2] >> 4);
+            let start = terrain
+                .starts_at(home.0, home.1)
+                .into_iter()
+                .find(|start| start.name == village)
+                .expect("the located chunk owns the start");
+            let put = |game: &mut crate::game::Game<'_>, refs: Vec<(Arc<str>, (i32, i32))>| {
+                let mut chunk = Chunk::empty(home.0 + 1, home.1);
+                chunk.structure_refs = refs;
+                game.world
+                    .chunks
+                    .insert((home.0 + 1, home.1), Arc::new(chunk));
+            };
+            let beside = [home.0 + 1, home.1];
+            assert_eq!(overworld.structure_starts(game, beside), None, "not loaded");
+            put(game, Vec::new());
+            assert_eq!(overworld.structure_starts(game, beside), Some(Vec::new()));
+
+            // A chunk beside the start's own gives the start, once, and the chunk that owns it.
+            put(
+                game,
+                vec![(Arc::from(village), home), (Arc::from(village), home)],
+            );
+            let starts = overworld.structure_starts(game, beside).unwrap();
+            assert_eq!(starts.len(), 1);
+            assert_eq!(starts[0].structure, village);
+            assert_eq!(starts[0].chunk, [home.0, home.1]);
+            let saved: Vec<_> = start.pieces.iter().filter_map(|p| p.save()).collect();
+            assert!(!saved.is_empty(), "a village's pieces are saved");
+            assert_eq!(starts[0].pieces, saved);
+
+            // A reference to another structure of that chunk is not this start.
+            put(game, vec![(Arc::from("minecraft:mineshaft"), home)]);
+            assert_eq!(overworld.structure_starts(game, beside), Some(Vec::new()));
+
+            // Starts the generator doesn't hold are unknown, and nothing is built.
+            let far = (home.0 + 4000, home.1);
+            put(game, vec![(Arc::from(village), far)]);
+            assert_eq!(overworld.structure_starts(game, beside), None);
+            assert!(
+                terrain.cached_starts_at(far.0, far.1).is_none(),
+                "the read built no start"
+            );
+            let stale = LevelRef::new(
+                WorldEpoch::new(overworld.epoch().get() + 1),
+                overworld.dimension(),
+            );
+            assert_eq!(stale.structure_starts(game, beside), None);
         });
     }
 

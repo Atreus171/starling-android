@@ -438,12 +438,10 @@ impl Game<'_> {
                     let begin = at(level);
                     let (mut next, mut drawn) = (0, None);
                     if level.random_tick_sections.known_all_empty(list, begin) {
-                        drawn = b.tick_chunks_precipitation(
-                            level,
-                            ticks,
-                            &scratch.ticking,
-                            |level| at(level) != begin,
-                        );
+                        drawn =
+                            b.tick_chunks_precipitation(level, ticks, &scratch.ticking, |level| {
+                                at(level) != begin
+                            });
                         next = drawn.unwrap_or(scratch.ticking.len());
                     }
                     for &(x, z) in &scratch.ticking[next..] {
@@ -525,7 +523,8 @@ impl Game<'_> {
                             level.random_tick_sections.put_back((x, z), cursor);
                         }
                     }
-                    if at(level) == begin && !level.random_tick_sections.known_all_empty(list, begin)
+                    if at(level) == begin
+                        && !level.random_tick_sections.known_all_empty(list, begin)
                     {
                         level
                             .random_tick_sections
@@ -636,6 +635,7 @@ impl Game<'_> {
         for &key in self.tick_chunks.removed() {
             self.random_tick_sections.remove(&key);
             self.portals.sections.remove(&key);
+            self.portals.travel_sections.remove(&key);
             self.tick_scratch.sensing_sections.remove(&key);
             self.tick_scratch.dripleaf_sections.remove(&key);
             self.end.gateway_sections.remove(&key);

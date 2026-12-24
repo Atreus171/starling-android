@@ -130,7 +130,7 @@ struct Flags {
     upgrade: Arc<horizon_world::datafix::progress::UpgradeProgress>,
     /// Where the window's debug entries want the server's lines for (its
     /// dimension and feet), and the lines of the last tick there.
-    debug_at: Mutex<Option<(Dim, [i32; 3])>>,
+    debug_at: Mutex<Option<(Dim, [i32; 3], bool)>>,
     debug: Mutex<super::debug_lines::ServerDebug>,
     /// The world's station tables, its packs' stonecutter and smithing recipes
     /// included: the window lists its station menus by them, as the server
@@ -383,10 +383,11 @@ impl Integrated {
     pub fn smoothed_tick_ms(&self) -> f32 {
         f32::from_bits(self.flags.smoothed_tick_ms.load(Ordering::Relaxed))
     }
-    /// Asks for the debug entries' server lines at `at`, or stops asking.
-    pub(super) fn request_debug(&self, at: Option<(Dim, [i32; 3])>) {
+    /// Asks for the debug entries' server lines at `at`, or stops asking; `load_map` for the
+    /// chunk statuses around it too.
+    pub(super) fn request_debug(&self, at: Option<(Dim, [i32; 3])>, load_map: bool) {
         if let Ok(mut want) = self.flags.debug_at.lock() {
-            *want = at;
+            *want = at.map(|(dim, feet)| (dim, feet, load_map));
         }
     }
     /// The debug entries' server lines of the last tick.
@@ -597,10 +598,32 @@ impl Serving {
         self.flags.saving.store(saving, Ordering::Relaxed);
     }
 
+    /// Drop the generators published for `dimensions` (`Integrated::terrain`): each reads its level's save.
+    pub(in crate::game) fn forget_terrain(&self, dimensions: &[&str]) {
+        if let Ok(mut terrains) = self.flags.terrain.lock() {
+            terrains.retain(|dimension, _| !dimensions.contains(dimension));
+        }
+    }
+
     /// Ask the integrated window to drop its far-terrain `Lod` and pending `LodRequest`
     /// so shared `SaveDir` / native store handles are released before terrain erasure.
     pub(in crate::game) fn evict_client_lod(&self, timeout: Duration) -> bool {
         self.flags.evict_client_lod(timeout)
+    }
+}
+impl Game<'_> {
+    /// Hand the window the generator of the level in place (`Integrated::terrain`).
+    fn publish_terrain(&self, flags: &Flags) {
+        if let (Some(terrain), Ok(mut terrains)) = (self.end.locator(), flags.terrain.lock()) {
+            terrains.insert(self.dim.id(), terrain);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn publish_terrain_for_test(&self) {
+        if let Some(serving) = &self.serving {
+            self.publish_terrain(&serving.flags);
+        }
     }
 }
 enum Publish {
@@ -693,6 +716,9 @@ impl Game<'_> {
         create: Option<&WorldOptions>,
     ) -> Result<()> {
         self.client_logging_out();
+        if let Ok(mut swaps) = horizon_client::lan::handoff::SWAPS.lock() {
+            swaps.clear();
+        }
         horizon_client::command::vanilla::set_horizon_commands(
             self.options.pregen || horizon_hooks::engine::pregen_command(),
         );
@@ -1075,7 +1101,6 @@ impl Game<'_> {
                 #[cfg(test)]
                 if flags.fail_tick.swap(false, Ordering::Relaxed) {
                     self.level.name = "saved after integrated tick panic".into();
-                    self.experience.total = 37;
                     panic!("integrated tick fixture");
                 }
                 if paused && !was_paused && !export_clock {
@@ -1111,11 +1136,7 @@ impl Game<'_> {
                         self.debug_charts.smoothed_tick_ms.to_bits(),
                         Ordering::Relaxed,
                     );
-                    if let (Some(terrain), Ok(mut terrains)) =
-                        (self.end.locator(), flags.terrain.lock())
-                    {
-                        terrains.insert(self.dim.id(), terrain);
-                    }
+                    self.publish_terrain(flags);
                 }
                 Ok(())
             });
@@ -1165,10 +1186,10 @@ impl Game<'_> {
             return;
         };
         let want = serving.flags.debug_at.lock().ok().and_then(|w| *w);
-        if let Some((at, feet)) = want
+        if let Some((at, feet, load_map)) = want
             && at == dim
         {
-            let lines = self.server_debug_lines(feet);
+            let lines = self.server_debug_lines(feet, load_map);
             if let Ok(mut debug) = serving.flags.debug.lock() {
                 *debug = lines;
             }
@@ -2395,8 +2416,8 @@ pub(super) mod tests {
                 "the server thread panicked: integrated tick fixture"
             );
             let saved = horizon_client::save::Level::read(&root).unwrap();
+            // The world's own data; the players are the hub's guests, and this world has none.
             assert_eq!(saved.name, "saved after integrated tick panic");
-            assert_eq!(saved.xp_total, 37);
             assert_eq!(flags.published.load(Ordering::Relaxed), 0);
             assert!(game.session_lock.is_none());
             std::fs::remove_dir_all(&root).ok();

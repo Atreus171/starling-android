@@ -5,11 +5,11 @@
 //! lines (`ServerDebug`); on another server they show what vanilla shows
 //! there, nothing or `??`.
 use super::Game;
-use crate::game::dragon::{CRYSTAL_IDS, SPECIAL};
+use crate::game::dragon::CRYSTAL_IDS;
 use horizon_client::{
     debug_entries::{self, ENTRIES},
     debug_layout::{Displayer, Fact, Group},
-    debug_overlay as overlay,
+    debug_overlay as overlay, debug_widgets,
 };
 use horizon_core::java_number;
 use horizon_world::{
@@ -22,8 +22,9 @@ use std::collections::HashSet;
 const LOOKING_AT_RANGE: f64 = 20.0;
 
 /// The entries whose lines come from the server thread.
-const SERVER_ENTRIES: [&str; 5] = [
+const SERVER_ENTRIES: [&str; 6] = [
     "chunk_generation_stats",
+    "chunk_load_status",
     "chunk_source_stats",
     "entity_spawn_counts",
     "heightmap",
@@ -52,7 +53,12 @@ pub(super) struct ServerDebug {
     /// `ChunkAccess.isOldNoiseGeneration` of the server chunk at the feet:
     /// it was loaded with `blending_data`.
     pub old_noise: bool,
+    /// `ChunkLoadStatusView` of `LOAD_MAP_RADIUS` around the feet, when asked for.
+    pub load_map: Vec<Option<horizon_client::level_loading::Status>>,
 }
+
+/// `16 + ChunkLevel.RADIUS_AROUND_FULL_CHUNK`, the radius of the chunk load map.
+const LOAD_MAP_RADIUS: i32 = 27;
 
 impl Game<'_> {
     /// Every enabled entry's lines, by identifier.
@@ -64,12 +70,29 @@ impl Game<'_> {
             .filter(|path| self.debug_entries.enabled(path, self.debug, reduced))
             .collect();
         paths.sort_unstable();
-        let server = self.server_debug(paths.iter().any(|p| SERVER_ENTRIES.contains(p)));
+        let server = self.server_debug(
+            paths.iter().any(|p| SERVER_ENTRIES.contains(p)),
+            paths.contains(&"chunk_load_status"),
+        );
         for path in paths {
             match path {
                 "biome" => self.debug_biome_line(d),
                 "chunk_render_stats" => self.debug_chunk_render_line(d),
                 "chunk_source_stats" => self.debug_chunk_source_lines(d, server.as_ref()),
+                "chunk_load_status" => {
+                    if let Some(server) = &server
+                        && !server.load_map.is_empty()
+                    {
+                        let map = debug_widgets::load_map(LOAD_MAP_RADIUS, &server.load_map);
+                        d.widget(Group::ChunkGeneration, map);
+                    }
+                }
+                "chunk_section_status" => self.debug_section_map(d),
+                "lightmap_texture" => {
+                    if let Some(r) = &self.renderer {
+                        d.widget(Group::Light, debug_widgets::lightmap(&r.lightmap_pixels));
+                    }
+                }
                 "day_count" => {
                     if self.player.is_some() {
                         let day = self.world.day_time.div_euclid(24000);
@@ -290,14 +313,44 @@ impl Game<'_> {
 
     /// The integrated server's lines when an entry wants them; the request
     /// (the dimension and the feet) goes with it, for the next server tick.
-    fn server_debug(&self, wanted: bool) -> Option<ServerDebug> {
+    fn server_debug(&self, wanted: bool, load_map: bool) -> Option<ServerDebug> {
         let server = self.integrated.as_ref()?;
         let at = self
             .debug_feet()
             .filter(|_| wanted)
             .map(|feet| (self.dim, feet));
-        server.request_debug(at);
+        server.request_debug(at, load_map);
         at.map(|_| server.debug())
+    }
+
+    /// `DebugEntryChunkSectionStatus`, around the camera the world was last drawn from.
+    fn debug_section_map(&self, d: &mut Displayer) {
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
+        let Some(sections) = renderer.section_columns() else {
+            return;
+        };
+        let mut compiling: horizon_client::fast_hash::FxHashSet<(i32, i32)> = self
+            .world
+            .dirty_sections
+            .columns()
+            .map(|(column, _)| column)
+            .collect();
+        compiling.extend(self.streaming.meshing_columns());
+        let (cx, cz) = sections.center;
+        let map = debug_widgets::section_map(sections.radius, |dx, dz| {
+            let key = (cx + dx, cz + dz);
+            let in_view = sections.meshed.get(&key).copied();
+            debug_widgets::SectionColumn {
+                meshed: in_view.is_some(),
+                compiling: compiling.contains(&key),
+                loaded: self.world.chunks.contains_key(&key),
+                lit: self.streaming.is_lit(key.0, key.1),
+                in_view: in_view == Some(true),
+            }
+        });
+        d.widget(Group::ChunkRendering, map);
     }
 
     /// `DebugEntryBiome`: the client level's biome at the feet, inside the
@@ -541,8 +594,9 @@ impl Game<'_> {
         block.map(|h| h.pos)
     }
 
-    /// `FluidState`'s registered name and properties at `pos`: a source is
-    /// `water`/`lava` with `falling`, a flowing one `flowing_*` with `level`.
+    /// `FluidState`'s registered name and properties at `pos`: vanilla water
+    /// and lava share one holder with `source` and `level`; modded fluids keep
+    /// their kind name and `falling`.
     fn fluid_state(&self, pos: [i32; 3]) -> (String, Vec<(&'static str, String)>) {
         use horizon_client::blocks::Fluid;
         let f = self
@@ -562,15 +616,7 @@ impl Game<'_> {
                 );
             }
         };
-        let falling = ("falling", f.fluid_falling.to_string());
-        if f.fluid_level == 8 && !f.fluid_falling {
-            (format!("minecraft:{kind}"), vec![falling])
-        } else {
-            (
-                format!("minecraft:flowing_{kind}"),
-                vec![falling, ("level", f.fluid_level.to_string())],
-            )
-        }
+        vanilla_fluid_state(kind, f.fluid_level, f.fluid_falling)
     }
 
     /// `DebugEntryLookingAt.FluidStateInfo` or `FluidTagInfo`.
@@ -643,10 +689,9 @@ impl Game<'_> {
                     "minecraft:end_crystal",
                     self.crystals.get(i as usize)?.position,
                 ),
-                // The picker numbers the parts from `SPECIAL`, not by entity id.
                 None => {
-                    let dragon = self.dragon.as_ref()?;
-                    let part = dragon.part_geometry(id.checked_sub(SPECIAL)? as usize);
+                    let (dragon, part) = self.hit_dragon_part(id)?;
+                    let part = dragon.part_geometry(part);
                     ("minecraft:ender_dragon", part.0)
                 }
             };
@@ -658,7 +703,7 @@ impl Game<'_> {
     /// The server thread's half of the debug entries, in the level of
     /// `dim` while it is in place: the server chunk's heightmaps, the local
     /// difficulty, the last spawn state and the chunk source's counts.
-    pub(super) fn server_debug_lines(&self, feet: [i32; 3]) -> ServerDebug {
+    pub(super) fn server_debug_lines(&self, feet: [i32; 3], load_map: bool) -> ServerDebug {
         let [x, y, z] = feet;
         let key = (x >> 4, z >> 4);
         let loaded = self.world.chunks.contains_key(&key);
@@ -685,12 +730,54 @@ impl Game<'_> {
                 .as_ref()
                 .is_some_and(|saved| saved.root.contains_key(&"blending_data".into()))
         });
+        let radius = if load_map { LOAD_MAP_RADIUS } else { -1 };
+        let load_map = (-radius..=radius)
+            .flat_map(|dx| (-radius..=radius).map(move |dz| (key.0 + dx, key.1 + dz)))
+            .map(|(x, z)| self.streaming.latest_status(&self.world, x, z))
+            .collect();
         ServerDebug {
+            load_map,
             heights,
             difficulty,
             spawn_counts,
             chunks,
             old_noise,
         }
+    }
+}
+
+fn vanilla_fluid_state(
+    kind: &str,
+    level: u8,
+    falling: bool,
+) -> (String, Vec<(&'static str, String)>) {
+    let source = level == 8 && !falling;
+    (
+        format!("minecraft:{kind}"),
+        vec![("source", source.to_string()), ("level", level.to_string())],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vanilla_fluid_state;
+
+    #[test]
+    fn vanilla_fluid_state_uses_source_and_level_properties() {
+        let props = |source: &str, level: &str| {
+            vec![("source", source.to_owned()), ("level", level.to_owned())]
+        };
+        assert_eq!(
+            vanilla_fluid_state("water", 8, false),
+            ("minecraft:water".to_owned(), props("true", "8"))
+        );
+        assert_eq!(
+            vanilla_fluid_state("water", 5, false),
+            ("minecraft:water".to_owned(), props("false", "5"))
+        );
+        assert_eq!(
+            vanilla_fluid_state("lava", 8, true),
+            ("minecraft:lava".to_owned(), props("false", "8"))
+        );
     }
 }
