@@ -586,6 +586,8 @@ impl Link {
         Link::spawn(move |open, rx| {
             let mut writer = Writer::new(open, target);
             writer.grips_only = true;
+            // Nothing asks this one to scan again when Windows lists the pad late.
+            writer.scans_left = SCAN_TRIES;
             writer.run(rx);
         })
     }

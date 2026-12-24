@@ -36,15 +36,12 @@ impl Grips {
                     return;
                 };
                 #[cfg(windows)]
-                let path = if horizon_dualsense::output_allowed() {
-                    if let Some(target) = super::xbox_target(gilrs, id) {
+                let path = match wgi_target(gilrs, id) {
+                    Some(target) if horizon_dualsense::output_allowed() => {
                         log::info!("Controller vibration: {}: WGI grips", describe(&pad));
                         Path::Wgi(horizon_dualsense::xbox::Link::start_grips(target))
-                    } else {
-                        Path::None
                     }
-                } else {
-                    find_path(&pad)
+                    _ => find_path(&pad),
                 };
                 #[cfg(not(windows))]
                 let path = find_path(&pad);
@@ -109,6 +106,25 @@ impl Grips {
         self.paths.clear();
         self.playing.clear();
     }
+}
+
+/// Pad `id` as `Link::start_grips` counts it: among the pads with its ids that can vibrate.
+/// Windows lists an Xbox pad a second time as a raw HID entry that can't.
+#[cfg(windows)]
+fn wgi_target(gilrs: &gilrs::Gilrs, id: PadId) -> Option<horizon_dualsense::xbox::Target> {
+    let pad = gilrs
+        .connected_gamepad(id)
+        .filter(|pad| pad.is_ff_supported())?;
+    let (vendor, product) = (pad.vendor_id()?, pad.product_id()?);
+    let index = gilrs
+        .gamepads()
+        .take_while(|(other, _)| *other != id)
+        .filter(|(_, other)| {
+            other.is_ff_supported()
+                && (other.vendor_id(), other.product_id()) == (Some(vendor), Some(product))
+        })
+        .count();
+    Some(horizon_dualsense::xbox::Target::new(vendor, product, index))
 }
 
 fn find_path(pad: &gilrs::Gamepad) -> Path {
