@@ -1294,6 +1294,13 @@ ids.
 - **Thread.** A report can block for milliseconds, so a thread of its own owns
   the pad, as the DualSense's does: the game hands it the vibration's steps, it
   writes the motors and ends them, and it looks for the pad again when it goes.
+  Letting go of an Xbox pad doesn't wait for its thread: a Windows call can hang.
+  The thread stops the motors and ends by itself, and until then nothing else
+  writes to that model of pad. Quitting waits 200 ms at most.
+- **Two identical pads on Windows.** Gilrs doesn't say which Windows device a
+  pad is, so the outputs count it among the pads with its ids. After one of the
+  two reconnects, Windows may list them the other way round and their vibration
+  can swap until the game restarts.
 - **Failures.** A failed write drops the handle and the thread scans again
   after the usual second: a pad that refuses every report is not opened and
   dropped thousands of times a second, which is what a report ID its Bluetooth

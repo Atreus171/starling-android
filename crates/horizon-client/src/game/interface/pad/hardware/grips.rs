@@ -79,8 +79,8 @@ impl Grips {
         self.playing.retain(|(_, _, end)| *end > now);
     }
 
-    /// Stop what plays on the pads `on` picks. Release WGI before handing
-    /// a pad back to direct output so no late stop can cancel its next pulse.
+    /// Stop what plays on the pads `on` picks. A WGI one is let go
+    /// of: direct output's next pulse waits for its stop, so that can't cancel it.
     pub(super) fn stop(&mut self, on: impl Fn(PadId) -> bool) {
         self.playing.retain(|(pad, ..)| !on(*pad));
         #[cfg(windows)]

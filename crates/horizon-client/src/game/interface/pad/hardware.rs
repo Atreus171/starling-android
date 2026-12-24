@@ -23,6 +23,9 @@ mod triggers;
 
 use grips::Grips;
 
+/// How long quitting waits for the pads' motors to stop: a pad that hangs isn't waited for.
+const LAST_STOP: Duration = Duration::from_millis(200);
+
 /// How long a connected pad may stay silent before its fallback twin takes over.
 const SILENCE: Duration = Duration::from_secs(2);
 
@@ -1045,6 +1048,13 @@ impl PadRouter {
         }
     }
 
+    /// The game is quitting: let every pad's motors stop.
+    pub(in crate::game) fn close_output(&mut self) {
+        self.xbox.clear();
+        self.rumbles.clear();
+        xbox::finish(LAST_STOP);
+    }
+
     /// Routing ends: P1 gets the reader back, open as it was, and plays on with `owner`.
     pub(in crate::game) fn hand_back(&mut self, pads: &mut Pads, owner: Option<PadId>) {
         self.started = false;
@@ -1476,6 +1486,10 @@ impl Game<'_> {
         self.pad.devices.output = None;
         self.pad.devices.drop_xbox_output();
         self.pad.devices.rumbles.clear();
+        // Splitscreen's router waits once, for all its players.
+        if self.pad.feed.is_none() {
+            xbox::finish(LAST_STOP);
+        }
     }
 
     /// Play a vibration on the active pad: a DualSense through its own report, an Xbox One pad
