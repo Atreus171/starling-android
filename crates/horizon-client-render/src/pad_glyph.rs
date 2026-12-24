@@ -736,13 +736,35 @@ mod tests {
 
     #[test]
     fn every_family_has_its_own_file_for_every_button() {
+        // These are the positional buttons shared by all four families. Keep
+        // this list explicit: Button::ALL also contains family-specific
+        // buttons, so slicing it by enum order silently drops coverage when a
+        // new button is inserted.
+        const COMMON_BUTTONS: [Button; 16] = [
+            Button::South,
+            Button::East,
+            Button::West,
+            Button::North,
+            Button::LeftBumper,
+            Button::RightBumper,
+            Button::LeftTrigger,
+            Button::RightTrigger,
+            Button::Select,
+            Button::Start,
+            Button::LeftStick,
+            Button::RightStick,
+            Button::DPadUp,
+            Button::DPadDown,
+            Button::DPadLeft,
+            Button::DPadRight,
+        ];
         for (style, prefix) in [
             (GlyphStyle::Xbox, "xb_"),
             (GlyphStyle::PlayStation, "psx_"),
             (GlyphStyle::Nintendo, "nx_"),
             (GlyphStyle::Steam, "st_"),
         ] {
-            for button in Button::ALL.iter().copied().take(16) {
+            for button in COMMON_BUTTONS {
                 let name = file(button, style).unwrap_or_else(|| panic!("{button:?}"));
                 assert!(name.starts_with(prefix), "{name}");
             }
