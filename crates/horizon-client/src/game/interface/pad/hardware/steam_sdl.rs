@@ -6,7 +6,7 @@
 use horizon_client::gamepad::{Button, PadState};
 use sdl3::event::Event;
 use sdl3::gamepad::{Axis, Button as SdlButton, Gamepad};
-use sdl3::joystick::JoystickId;
+use sdl3::joystick::{Joystick, JoystickId};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -17,18 +17,16 @@ struct SteamSdl {
     _sdl: sdl3::Sdl,
     events: sdl3::EventPump,
     gamepad: sdl3::GamepadSubsystem,
-    pads: HashMap<gilrs::GamepadId, (JoystickId, Gamepad)>,
+    pads: HashMap<gilrs::GamepadId, (JoystickId, Gamepad, Option<Joystick>)>,
     targets: HashMap<gilrs::GamepadId, (Option<u16>, Option<u16>)>,
     unmatched: HashSet<gilrs::GamepadId>,
-    solo: Option<(JoystickId, Gamepad)>,
+    solo: Option<(JoystickId, Gamepad, Option<Joystick>)>,
     scan_pending: bool,
 }
 
-const SDL_EXTRA_MAPPINGS: [&str; 4] = [
+const SDL_EXTRA_MAPPINGS: [&str; 2] = [
     "03000000de2800000213000000000000,Steam Controller,a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,paddle1:b12,paddle2:b13,paddle3:b14,paddle4:b15,misc1:b11,misc2:b16,touchpad:b17,misc3:b19,misc4:b18,misc5:b21,misc6:b20,platform:Windows,",
     "03000000de2800000313000000000000,Steam Controller,a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,paddle1:b12,paddle2:b13,paddle3:b14,paddle4:b15,misc1:b11,misc2:b16,touchpad:b17,misc3:b19,misc4:b18,misc5:b21,misc6:b20,platform:Windows,",
-    "03000000de2800000512000000000000,Steam Deck,a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,paddle1:b12,paddle2:b13,paddle3:b14,paddle4:b15,misc1:b11,misc2:b16,touchpad:b17,misc3:b19,misc4:b18,platform:Windows,",
-    "030000007e0500006920000000000000,Nintendo Switch 2 Pro Controller,a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,misc1:b11,misc2:b12,paddle1:b13,paddle2:b14,platform:Windows,",
 ];
 
 pub(super) fn is_steam_physical(vendor: Option<u16>, product: Option<u16>) -> bool {
@@ -63,7 +61,7 @@ impl SteamSdl {
         if self
             .pads
             .get(&id)
-            .is_some_and(|(_, pad)| pad.connected() && pad.vendor_id() == vendor
+            .is_some_and(|(_, pad, _)| pad.connected() && pad.vendor_id() == vendor
                 && (product.is_none() || pad.product_id() == product))
         {
             self.scan_pending = false;
@@ -72,7 +70,7 @@ impl SteamSdl {
         self.pads.remove(&id);
         self.unmatched.remove(&id);
         self.scan_pending = false;
-        let occupied: Vec<_> = self.pads.values().map(|(id, _)| *id).collect();
+        let occupied: Vec<_> = self.pads.values().map(|(id, _, _)| *id).collect();
         let Some(sdl_id) = self
             .gamepad
             .gamepads()
@@ -89,7 +87,12 @@ impl SteamSdl {
             return;
         };
         if let Ok(pad) = self.gamepad.open(sdl_id) {
-            self.pads.insert(id, (sdl_id, pad));
+            let raw = self
+                ._sdl
+                .joystick()
+                .ok()
+                .and_then(|joysticks| joysticks.open(sdl_id).ok());
+            self.pads.insert(id, (sdl_id, pad, raw));
         } else {
             self.unmatched.insert(id);
         }
@@ -116,7 +119,7 @@ impl SteamSdl {
             self.scan_pending = true;
             self.unmatched.clear();
         }
-        let mapped = self.pads.get(&id).is_some_and(|(_, pad)| {
+        let mapped = self.pads.get(&id).is_some_and(|(_, pad, _)| {
             pad.connected()
                 && pad.vendor_id() == vendor
                 && (product.is_none() || pad.product_id() == product)
@@ -124,17 +127,17 @@ impl SteamSdl {
         if self.scan_pending || (!mapped && !self.unmatched.contains(&id)) {
             self.find_pad(id, vendor, product);
         }
-        let (_, pad) = self.pads.get(&id)?;
+        let (_, pad, raw) = self.pads.get(&id)?;
         if vendor != pad.vendor_id() || product.is_some() && product != pad.product_id() {
             return None;
         }
-        Some(sample(pad))
+        Some(sample(pad, raw.as_ref()))
     }
 
     fn state_any(&mut self) -> Option<(PadState, String, u16, u16)> {
         self.gamepad.update();
         self.events.poll_iter().for_each(drop);
-        let current = self.solo.as_ref().and_then(|(id, pad)| {
+        let current = self.solo.as_ref().and_then(|(id, pad, _)| {
             pad.connected()
                 .then_some((*id, pad.vendor_id()?, pad.product_id()?))
         });
@@ -151,7 +154,7 @@ impl SteamSdl {
                         .then_some((id, vendor, product))
                 })
         })?;
-        if self.solo.as_ref().is_none_or(|(id, pad)| {
+        if self.solo.as_ref().is_none_or(|(id, pad, _)| {
             *id != sdl_id || !pad.connected()
         }) {
             log::info!(
@@ -160,11 +163,17 @@ impl SteamSdl {
                         .name_for_id(sdl_id)
                     .unwrap_or_else(|_| "Steam/Switch controller".to_owned())
                 );
-            self.solo = Some((sdl_id, self.gamepad.open(sdl_id).ok()?));
+            let pad = self.gamepad.open(sdl_id).ok()?;
+            let raw = self
+                ._sdl
+                .joystick()
+                .ok()
+                .and_then(|joysticks| joysticks.open(sdl_id).ok());
+            self.solo = Some((sdl_id, pad, raw));
         }
-        let (_, pad) = self.solo.as_ref()?;
+        let (_, pad, raw) = self.solo.as_ref()?;
         Some((
-            sample(pad).0,
+            sample(pad, raw.as_ref()).0,
             pad.name().unwrap_or_else(|| "Steam Controller".into()),
             vendor,
             product,
@@ -172,7 +181,7 @@ impl SteamSdl {
     }
 }
 
-fn sample(pad: &Gamepad) -> (PadState, String) {
+fn sample(pad: &Gamepad, raw: Option<&Joystick>) -> (PadState, String) {
     let mut state = PadState::default();
     let mut button = |sdl, horizon| state.set(horizon, pad.button(sdl));
     button(SdlButton::South, Button::South);
@@ -198,9 +207,14 @@ fn sample(pad: &Gamepad) -> (PadState, String) {
     button(SdlButton::DPadLeft, Button::DPadLeft);
     button(SdlButton::DPadRight, Button::DPadRight);
     if is_switch_2(pad.vendor_id(), pad.product_id()) {
-        button(SdlButton::Misc2, Button::C);
-        button(SdlButton::LeftPaddle1, Button::GL);
-        button(SdlButton::RightPaddle1, Button::GR);
+        // SDL's Switch 2 HID driver reports these three controls as raw
+        // joystick buttons 12, 13 and 14. Do not replace the normal gamepad
+        // mapping: the raw read is only for the Switch-specific controls.
+        if let Some(raw) = raw {
+            state.set(Button::C, raw.button(12).unwrap_or(false));
+            state.set(Button::GR, raw.button(13).unwrap_or(false));
+            state.set(Button::GL, raw.button(14).unwrap_or(false));
+        }
     } else {
         button(SdlButton::LeftPaddle1, Button::L4);
         button(SdlButton::LeftPaddle2, Button::L5);
