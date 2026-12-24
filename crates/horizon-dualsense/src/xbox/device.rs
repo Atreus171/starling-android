@@ -579,6 +579,17 @@ pub struct Link {
 }
 
 impl Link {
+    /// Native Windows grip feedback, without a background mixer writing
+    /// zeroes every 50 ms while the four-motor writer owns the pad.
+    #[cfg(windows)]
+    pub fn start_grips(target: Target) -> Link {
+        Link::spawn(move |open, rx| {
+            let mut writer = Writer::new(open, target);
+            writer.grips_only = true;
+            writer.run(rx);
+        })
+    }
+
     /// Start the thread and look for the pad `target` names. Where the output is turned off
     /// ([`crate::output_allowed`]) no thread starts and the Link stays closed.
     #[cfg(not(target_os = "ios"))]
@@ -703,6 +714,8 @@ const RUMBLE_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(not(target_os = "ios"))]
 struct Writer {
+    #[cfg(windows)]
+    grips_only: bool,
     api: Option<HidApi>,
     pad: Option<Box<dyn Handle>>,
     open: Arc<AtomicU8>,
@@ -741,6 +754,8 @@ impl Handle for Xbox {
 impl Writer {
     fn new(open: Arc<AtomicU8>, target: Target) -> Self {
         Writer {
+            #[cfg(windows)]
+            grips_only: false,
             api: None,
             pad: None,
             open,
@@ -801,6 +816,28 @@ impl Writer {
     fn scan(&mut self) {
         self.scans_left -= 1;
         self.next_scan = Instant::now() + RETRY_INTERVAL;
+        #[cfg(windows)]
+        if self.grips_only {
+            match wgi::Pad::grips(self.target) {
+                Ok(Some(pad)) => {
+                    let transport = if pad.wireless() {
+                        Transport::Bluetooth
+                    } else {
+                        Transport::Usb
+                    };
+                    self.open.store(1 + transport as u8, Ordering::Relaxed);
+                    self.opened(Box::new(Xbox {
+                        backend: Backend::Wgi(pad),
+                        transport,
+                        frame: Frame::Gip,
+                        report: Report::Sony,
+                    }));
+                }
+                Ok(None) => {}
+                Err(e) => log::warn!("Horizon: Windows grip feedback: {e}"),
+            }
+            return;
+        }
         let api = match self.api.as_mut() {
             Some(api) => api.refresh_devices().map(|()| &*api),
             None => HidApi::new().map(|api| &*self.api.insert(api)),

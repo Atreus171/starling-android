@@ -7,6 +7,8 @@ use std::time::Instant;
 /// How a pad vibrates, found at its first vibration.
 enum Path {
     Gilrs,
+    #[cfg(windows)]
+    Wgi(horizon_dualsense::xbox::Link),
     #[cfg(target_os = "linux")]
     Evdev(horizon_dualsense::evdev::Link),
     /// Nothing reaches it; the log has said why.
@@ -33,11 +35,33 @@ impl Grips {
                 let Some(pad) = gilrs.connected_gamepad(id) else {
                     return;
                 };
-                self.paths.push((id, find_path(&pad)));
+                #[cfg(windows)]
+                let path = if horizon_dualsense::output_allowed() {
+                    if let Some(target) = super::xbox_target(gilrs, id) {
+                        log::info!("Controller vibration: {}: WGI grips", describe(&pad));
+                        Path::Wgi(horizon_dualsense::xbox::Link::start_grips(target))
+                    } else {
+                        Path::None
+                    }
+                } else {
+                    find_path(&pad)
+                };
+                #[cfg(not(windows))]
+                let path = find_path(&pad);
+                self.paths.push((id, path));
                 self.paths.len() - 1
             }
         };
         match &self.paths[index].1 {
+            #[cfg(windows)]
+            Path::Wgi(link) => {
+                let motors =
+                    horizon_dualsense::xbox::Motors::levels(pulse.strong, pulse.weak, [0.0; 2]);
+                link.rumble(vec![(
+                    motors,
+                    std::time::Duration::from_millis(u64::from(pulse.millis)),
+                )]);
+            }
             Path::Gilrs => match play_pulse(gilrs, id, pulse) {
                 Some((effect, end)) => self.playing.push((id, effect, end)),
                 // The log has said why.
@@ -58,9 +82,13 @@ impl Grips {
         self.playing.retain(|(_, _, end)| *end > now);
     }
 
-    /// Stop what plays on the pads `on` picks. They stay open for the next vibration.
+    /// Stop what plays on the pads `on` picks. Release WGI before handing
+    /// a pad back to direct output so no late stop can cancel its next pulse.
     pub(super) fn stop(&mut self, on: impl Fn(PadId) -> bool) {
         self.playing.retain(|(pad, ..)| !on(*pad));
+        #[cfg(windows)]
+        self.paths
+            .retain(|(pad, path)| !matches!(path, Path::Wgi(_)) || !on(*pad));
         #[cfg(target_os = "linux")]
         for (pad, path) in &self.paths {
             if let Path::Evdev(link) = path
