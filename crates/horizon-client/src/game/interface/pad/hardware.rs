@@ -557,7 +557,7 @@ impl Pads {
             }
             match event {
                 E::Connected => {
-                    steam_sdl::forget(id);
+                    steam_sdl::connected(id, &gilrs.gamepad(id));
                     log::info!("Controller connected: {}", describe(&gilrs.gamepad(id)));
                     // Some backends report the controllers already there as they open.
                     if !self.devices.known.contains(&id) {
@@ -1341,7 +1341,7 @@ impl PadRouter {
                     events.push(PadEvent::Gone(id));
                 }
                 gilrs::EventType::Connected => {
-                    steam_sdl::forget(id);
+                    steam_sdl::connected(id, &gilrs.gamepad(id));
                     log::info!("Controller connected: {}", describe(&gilrs.gamepad(id)));
                     self.xbox.iter().for_each(|(_, _, link, ..)| link.scan());
                     events.push(PadEvent::Back(id));

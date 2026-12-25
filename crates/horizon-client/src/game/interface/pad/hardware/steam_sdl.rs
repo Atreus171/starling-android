@@ -75,8 +75,9 @@ impl SteamSdl {
     }
 
     fn topology_changed(&mut self) {
-        // A previously unique match can become ambiguous on either backend.
-        self.pads.clear();
+        // Keep unrelated mappings: their queued taps still need to reach
+        // the router this frame, before the next pump clears the samples.
+        self.pads.retain(|_, (_, pad, _)| pad.connected());
         self.unmatched.clear();
         self.blocked.clear();
         self.scan_pending = true;
@@ -184,7 +185,23 @@ impl SteamSdl {
         let mut changed = false;
         for event in self.events.poll_iter() {
             match event {
-                Event::GamepadAdded { .. } | Event::GamepadRemoved { .. } => {
+                Event::GamepadAdded { which, .. } => {
+                    let model = (
+                        self.gamepad.vendor_for_id(which),
+                        self.gamepad.product_for_id(which),
+                    );
+                    self.pads.retain(|_, (key, pad, _)| {
+                        keep_mapping(
+                            *key,
+                            (pad.vendor_id(), pad.product_id()),
+                            model,
+                            Some(which),
+                        )
+                    });
+                    changed = true;
+                }
+                Event::GamepadRemoved { which, .. } => {
+                    self.pads.retain(|_, (key, _, _)| *key != which);
                     changed = true;
                 }
                 _ => record_event(&mut self.histories, event),
@@ -313,6 +330,15 @@ impl SteamSdl {
 }
 
 type Model = (Option<u16>, Option<u16>);
+
+fn keep_mapping(
+    key: JoystickId,
+    mapped: Model,
+    added: Model,
+    instance: Option<JoystickId>,
+) -> bool {
+    mapped != added || instance == Some(key)
+}
 
 #[cfg(any(target_os = "linux", test))]
 fn matching_path(
@@ -544,8 +570,21 @@ pub(super) fn forget(id: gilrs::GamepadId) {
     READER.with(|reader| {
         if let Some(sdl) = reader.borrow_mut().0.as_mut() {
             sdl.topology_changed();
+            sdl.pads.remove(&id);
             sdl.targets.remove(&id);
             sdl.reported.remove(&id);
+        }
+    });
+}
+
+pub(super) fn connected(id: gilrs::GamepadId, pad: &gilrs::Gamepad) {
+    forget(id);
+    let model = (pad.vendor_id(), pad.product_id());
+    READER.with(|reader| {
+        if let Some(sdl) = reader.borrow_mut().0.as_mut() {
+            sdl.pads.retain(|_, (key, mapped, _)| {
+                keep_mapping(*key, (mapped.vendor_id(), mapped.product_id()), model, None)
+            });
         }
     });
 }
@@ -636,6 +675,50 @@ fn trigger(value: i16) -> f32 {
 mod tests {
     use super::*;
     use horizon_client::gamepad::Taps;
+
+    #[test]
+    fn unrelated_hotplug_keeps_a_switch_paddle_tap_for_router_replay() {
+        let which = JoystickId::new(8);
+        let switch = (Some(0x057e), Some(0x2069));
+        let steam = (Some(0x28de), Some(0x1302));
+        let mut history = History::default();
+        let button = SdlButton::LeftPaddle1;
+        history.mapped.insert(button, Button::GL);
+        let mut histories = HashMap::from([(which, history)]);
+        record_event(
+            &mut histories,
+            Event::GamepadButtonDown {
+                timestamp: 1,
+                which,
+                button,
+            },
+        );
+        record_event(
+            &mut histories,
+            Event::GamepadButtonUp {
+                timestamp: 2,
+                which,
+                button,
+            },
+        );
+        let mut mappings = vec![(which, switch)];
+        mappings.retain(|&(key, model)| keep_mapping(key, model, steam, None));
+        let mut seen = Seen::default();
+        for (key, _) in &mappings {
+            histories[key].replay(&mut seen, &mut [[0.0; 2]; 2], None);
+        }
+        let mut taps = Taps::default();
+        let neutral = PadState::default();
+        taps.read(&Seen::default(), &neutral, 0.5);
+        assert!(taps.read(&seen, &neutral, 0.5).held(Button::GL));
+        assert!(!keep_mapping(which, switch, switch, None));
+        assert!(!keep_mapping(
+            which,
+            switch,
+            switch,
+            Some(JoystickId::new(9))
+        ));
+    }
 
     #[test]
     fn exact_device_paths_retain_sdl_extras_when_identical_pads_enumerate_backwards() {
