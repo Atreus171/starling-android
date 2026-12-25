@@ -1350,6 +1350,14 @@ impl PadRouter {
             }
         }
         for (id, pad) in gilrs.gamepads() {
+            // A same-model hotplug can invalidate the pairing after the SDL
+            // pump. Recheck identity before consuming this frame's history.
+            if !steam_sdl::mapped(id)
+                && (steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id())
+                    || steam_sdl::is_switch_2(pad.vendor_id(), pad.product_id()))
+            {
+                let _ = steam_sdl::state_for(gilrs, id, pad.vendor_id(), pad.product_id());
+            }
             if steam_sdl::mapped(id) {
                 let mut peaks = [[0.0; 2]; 2];
                 steam_sdl::replay(

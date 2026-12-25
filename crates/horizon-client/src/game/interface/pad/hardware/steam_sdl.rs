@@ -133,14 +133,12 @@ impl SteamSdl {
         });
         let matched = matched.filter(|key| !self.pads.values().any(|(used, _, _)| used == key));
         let Some(sdl_id) = matched else {
-            self.blocked.insert(target);
             if self.reported.insert(id) {
                 log::warn!("No unique SDL match for {vendor:04x?}:{product:04x?}; using gilrs");
             }
             self.unmatched.insert(id);
             return;
         };
-        self.blocked.remove(&target);
         if let Ok(pad) = self.gamepad.open(sdl_id) {
             self.solo.retain(|(key, _, _)| *key != sdl_id);
             self.reported.remove(&id);
@@ -159,6 +157,11 @@ impl SteamSdl {
                 },
                 pad.mapping().unwrap_or_else(|| "unavailable".into())
             );
+            // A hotplug can invalidate a pairing after pump recorded events.
+            // Refresh the live state without losing that instance's samples.
+            if let Some(history) = self.histories.get_mut(&sdl_id) {
+                history.sample(&pad, raw.as_ref());
+            }
             self.pads.insert(id, (sdl_id, pad, raw));
         } else {
             if self.reported.insert(id) {
@@ -308,16 +311,29 @@ impl SteamSdl {
         peaks: &mut [[f32; 2]; 2],
     ) -> Option<(PadState, String, u16, u16)> {
         self.scan_solo();
-        let mut candidates = self.solo.iter().chain(self.pads.values());
-        self.selected = select_pad(
+        // Retry bookkeeping can expire before every peer is probed again.
+        // Derive exclusions from all unresolved IDs, not the last lookup.
+        self.blocked.clear();
+        self.blocked.extend(
+            self.targets
+                .iter()
+                .filter_map(|(id, &model)| (!self.pads.contains_key(id)).then_some(model)),
+        );
+        self.selected = select_eligible(
             self.selected,
-            candidates
-                .clone()
-                .filter(|(_, pad, _)| !self.blocked.contains(&(pad.vendor_id(), pad.product_id())))
-                .filter_map(|(id, _, _)| Some((*id, self.histories.get(id)?))),
+            &self.histories,
+            &self.blocked,
+            self.solo
+                .iter()
+                .map(|(id, pad, _)| (*id, (pad.vendor_id(), pad.product_id()))),
+            self.pads.values().map(|(key, _, _)| *key),
         );
         let key = self.selected?;
-        let (_, pad, _) = candidates.find(|(id, _, _)| *id == key)?;
+        let (_, pad, _) = self
+            .solo
+            .iter()
+            .chain(self.pads.values())
+            .find(|(id, _, _)| *id == key)?;
         let history = self.histories.get(&key)?;
         history.replay(seen, peaks, None);
         Some((
@@ -330,6 +346,24 @@ impl SteamSdl {
 }
 
 type Model = (Option<u16>, Option<u16>);
+
+// Only unidentified instances are ambiguous. A verified path on another
+// controller of the same model is still safe to read.
+fn select_eligible(
+    current: Option<JoystickId>,
+    histories: &HashMap<JoystickId, History>,
+    blocked: &HashSet<Model>,
+    solo: impl Iterator<Item = (JoystickId, Model)>,
+    verified: impl Iterator<Item = JoystickId>,
+) -> Option<JoystickId> {
+    let eligible = solo.filter_map(|(key, model)| (!blocked.contains(&model)).then_some(key));
+    select_pad(
+        current,
+        eligible
+            .chain(verified)
+            .filter_map(|id| Some((id, histories.get(&id)?))),
+    )
+}
 
 fn keep_mapping(
     key: JoystickId,
@@ -675,6 +709,38 @@ fn trigger(value: i16) -> f32 {
 mod tests {
     use super::*;
     use horizon_client::gamepad::Taps;
+
+    #[test]
+    fn a_verified_pad_keeps_its_tap_while_its_unidentified_peer_is_blocked() {
+        let model = (Some(0x057e), Some(0x2069));
+        let a = JoystickId::new(3);
+        let b = JoystickId::new(4);
+        let mut tap = PadState::default();
+        tap.set(Button::GL, true);
+        let mut histories = HashMap::from([(a, History::default()), (b, History::default())]);
+        histories.get_mut(&a).unwrap().samples.push(tap);
+        histories.get_mut(&b).unwrap().live.set(Button::GR, true);
+        let blocked = HashSet::from([model]);
+        let paths = [
+            (b, "/dev/input/event4".into()),
+            (a, "/dev/input/event3".into()),
+        ];
+        let verified = matching_path("/dev/input/event3", paths.into_iter());
+        let selected = select_eligible(
+            Some(b),
+            &histories,
+            &blocked,
+            [(b, model)].into_iter(),
+            verified.into_iter(),
+        );
+        assert!(selected == Some(a));
+        let mut seen = Seen::default();
+        let history = &histories[&selected.unwrap()];
+        history.replay(&mut seen, &mut [[0.0; 2]; 2], None);
+        let mut taps = Taps::default();
+        taps.read(&Seen::default(), &PadState::default(), 0.5);
+        assert_eq!(taps.read(&seen, &history.live, 0.5), tap);
+    }
 
     #[test]
     fn unrelated_hotplug_keeps_a_switch_paddle_tap_for_router_replay() {
