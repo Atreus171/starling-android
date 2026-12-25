@@ -19,6 +19,8 @@ struct SteamSdl {
     gamepad: sdl3::GamepadSubsystem,
     pads: HashMap<gilrs::GamepadId, (JoystickId, Gamepad, Option<Joystick>)>,
     blocked: HashSet<Model>,
+    targets: HashMap<gilrs::GamepadId, (Option<u16>, Option<u16>)>,
+    scan_pending: bool,
     unmatched: HashSet<gilrs::GamepadId>,
     reported: HashSet<gilrs::GamepadId>,
     solo: Vec<(JoystickId, Gamepad, Option<Joystick>)>,
@@ -60,6 +62,8 @@ impl SteamSdl {
             gamepad,
             pads: HashMap::new(),
             blocked: HashSet::new(),
+            targets: HashMap::new(),
+            scan_pending: true,
             unmatched: HashSet::new(),
             reported: HashSet::new(),
             solo: Vec::new(),
@@ -75,7 +79,7 @@ impl SteamSdl {
         self.pads.clear();
         self.unmatched.clear();
         self.blocked.clear();
-        self.solo_scan = None;
+        self.scan_pending = true;
     }
 
     fn find_pad(
@@ -89,26 +93,44 @@ impl SteamSdl {
         self.unmatched.remove(&id);
         self.pads.retain(|_, (_, pad, _)| pad.connected());
         let target = (vendor, product);
+        let candidates = self.gamepad.gamepads().unwrap_or_default();
         let matched = unique_match(
             target,
             gilrs
                 .gamepads()
                 .map(|(_, p)| (p.vendor_id(), p.product_id())),
-            self.gamepad
-                .gamepads()
-                .ok()
-                .into_iter()
-                .flatten()
-                .map(|key| {
+            candidates.iter().copied().map(|key| {
+                (
+                    key,
                     (
-                        key,
-                        (
-                            self.gamepad.vendor_for_id(key),
-                            self.gamepad.product_for_id(key),
-                        ),
-                    )
-                }),
+                        self.gamepad.vendor_for_id(key),
+                        self.gamepad.product_for_id(key),
+                    ),
+                )
+            }),
         );
+        // Linux can expose the very same event node through both APIs. An
+        // exact path preserves SDL-only paddles even with duplicate models.
+        #[cfg(target_os = "linux")]
+        let matched = matched.or_else(|| {
+            use gilrs::LinuxGamepadExt as _;
+            let pad = gilrs.connected_gamepad(id)?;
+            let path = pad.devpath().to_str()?;
+            matching_path(
+                path,
+                candidates.into_iter().filter_map(|key| {
+                    if (
+                        self.gamepad.vendor_for_id(key),
+                        self.gamepad.product_for_id(key),
+                    ) != target
+                    {
+                        return None;
+                    }
+                    Some((key, self.gamepad.path_for_id(key).ok()?))
+                }),
+            )
+        });
+        let matched = matched.filter(|key| !self.pads.values().any(|(used, _, _)| used == key));
         let Some(sdl_id) = matched else {
             self.blocked.insert(target);
             if self.reported.insert(id) {
@@ -186,6 +208,10 @@ impl SteamSdl {
         vendor: Option<u16>,
         product: Option<u16>,
     ) -> Option<PadState> {
+        if self.targets.insert(id, (vendor, product)) != Some((vendor, product)) {
+            self.unmatched.remove(&id);
+            self.reported.remove(&id);
+        }
         if !self.unmatched.is_empty() && self.last_retry.elapsed() >= RETRY_DELAY {
             self.unmatched.clear();
             self.last_retry = Instant::now();
@@ -211,9 +237,10 @@ impl SteamSdl {
 
     // Keep every candidate open so SDL reports short taps even on an idle pad.
     fn scan_solo(&mut self) {
-        if self.solo_scan.is_some_and(|at| at.elapsed() < RETRY_DELAY) {
+        if !self.scan_pending && self.solo_scan.is_some_and(|at| at.elapsed() < RETRY_DELAY) {
             return;
         }
+        self.scan_pending = false;
         self.solo_scan = Some(Instant::now());
         let Ok(ids) = self.gamepad.gamepads() else {
             return;
@@ -286,6 +313,19 @@ impl SteamSdl {
 }
 
 type Model = (Option<u16>, Option<u16>);
+
+#[cfg(any(target_os = "linux", test))]
+fn matching_path(
+    path: &str,
+    candidates: impl Iterator<Item = (JoystickId, String)>,
+) -> Option<JoystickId> {
+    if path.is_empty() {
+        return None;
+    }
+    let mut matches = candidates.filter(|(_, candidate)| candidate == path);
+    let (key, _) = matches.next()?;
+    matches.next().is_none().then_some(key)
+}
 
 // VID/PID identifies a model, not an individual pad. Neither enumeration
 // order nor a free slot establishes which player's controller SDL opened.
@@ -500,10 +540,11 @@ pub(super) fn pump() {
     });
 }
 
-pub(super) fn topology_changed(id: gilrs::GamepadId) {
+pub(super) fn forget(id: gilrs::GamepadId) {
     READER.with(|reader| {
         if let Some(sdl) = reader.borrow_mut().0.as_mut() {
             sdl.topology_changed();
+            sdl.targets.remove(&id);
             sdl.reported.remove(&id);
         }
     });
@@ -595,6 +636,22 @@ fn trigger(value: i16) -> f32 {
 mod tests {
     use super::*;
     use horizon_client::gamepad::Taps;
+
+    #[test]
+    fn exact_device_paths_retain_sdl_extras_when_identical_pads_enumerate_backwards() {
+        let a = JoystickId::new(1);
+        let b = JoystickId::new(2);
+        let paths = [
+            (b, "/dev/input/event7".to_owned()),
+            (a, "/dev/input/event3".to_owned()),
+        ];
+        assert!(matching_path("/dev/input/event3", paths.clone().into_iter()) == Some(a));
+        assert!(matching_path("/dev/input/event7", paths.clone().into_iter()) == Some(b));
+        assert!(matching_path("/dev/hidraw3", paths.into_iter()).is_none());
+        assert!(
+            matching_path("same", [(a, "same".into()), (b, "same".into())].into_iter()).is_none()
+        );
+    }
 
     #[test]
     fn identical_pads_stay_on_gilrs_until_both_lists_are_unambiguous() {

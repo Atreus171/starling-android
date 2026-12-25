@@ -557,7 +557,7 @@ impl Pads {
             }
             match event {
                 E::Connected => {
-                    steam_sdl::topology_changed(id);
+                    steam_sdl::forget(id);
                     log::info!("Controller connected: {}", describe(&gilrs.gamepad(id)));
                     // Some backends report the controllers already there as they open.
                     if !self.devices.known.contains(&id) {
@@ -576,7 +576,7 @@ impl Pads {
                     self.devices.shown_light = None;
                 }
                 E::Disconnected => {
-                    steam_sdl::topology_changed(id);
+                    steam_sdl::forget(id);
                     log::info!("Controller disconnected: {}", describe(&gilrs.gamepad(id)));
                     self.devices.known.retain(|known| *known != id);
                     self.played.gone(id);
@@ -911,14 +911,24 @@ fn special_state(gilrs: &gilrs::Gilrs, id: PadId) -> Option<PadState> {
 // backend still stores each physical button under its own zero-based code.
 #[cfg(windows)]
 fn wgi_extra(pad: &gilrs::Gamepad, code: gilrs::ev::Code) -> Option<Button> {
-    match (pad.vendor_id()?, pad.product_id()?, code.into_u32()) {
+    // gilrs uses a nil UUID for the standardized Gamepad interface. Its
+    // codes are not the numbered buttons of a RawGameController.
+    if pad.uuid() == [0; 16] {
+        return None;
+    }
+    raw_extra(pad.vendor_id()?, pad.product_id()?, code.into_u32())
+}
+
+#[cfg(any(windows, test))]
+fn raw_extra(vendor: u16, product: u16, code: u32) -> Option<Button> {
+    match (vendor, product, code) {
         (0x057e, 0x2069, 20) => Some(Button::C),
         (0x057e, 0x2069, 18) => Some(Button::GR),
         (0x057e, 0x2069, 19) => Some(Button::GL),
-        (0x28de, 0x1205, 12) => Some(Button::R4),
-        (0x28de, 0x1205, 13) => Some(Button::L4),
-        (0x28de, 0x1205, 14) => Some(Button::R5),
-        (0x28de, 0x1205, 15) => Some(Button::L5),
+        (0x28de, 0x1205 | 0x1302 | 0x1303, 12) => Some(Button::R4),
+        (0x28de, 0x1205 | 0x1302 | 0x1303, 13) => Some(Button::L4),
+        (0x28de, 0x1205 | 0x1302 | 0x1303, 14) => Some(Button::R5),
+        (0x28de, 0x1205 | 0x1302 | 0x1303, 15) => Some(Button::L5),
         _ => None,
     }
 }
@@ -950,7 +960,7 @@ fn state_of(pad: &gilrs::Gamepad) -> PadState {
     #[cfg(windows)]
     if matches!(
         (pad.vendor_id(), pad.product_id()),
-        (Some(0x057e), Some(0x2069)) | (Some(0x28de), Some(0x1205))
+        (Some(0x057e), Some(0x2069)) | (Some(0x28de), Some(0x1205 | 0x1302 | 0x1303))
     ) {
         for (code, data) in pad.state().buttons() {
             if let Some(button) = wgi_extra(pad, code) {
@@ -1317,7 +1327,7 @@ impl PadRouter {
                     }
                 }
                 gilrs::EventType::Disconnected => {
-                    steam_sdl::topology_changed(id);
+                    steam_sdl::forget(id);
                     log::info!("Controller disconnected: {}", describe(&gilrs.gamepad(id)));
                     // Its own output goes with it: a link on the old one buzzes nothing.
                     self.xbox.retain(|(pad, ..)| *pad != id);
@@ -1331,7 +1341,7 @@ impl PadRouter {
                     events.push(PadEvent::Gone(id));
                 }
                 gilrs::EventType::Connected => {
-                    steam_sdl::topology_changed(id);
+                    steam_sdl::forget(id);
                     log::info!("Controller connected: {}", describe(&gilrs.gamepad(id)));
                     self.xbox.iter().for_each(|(_, _, link, ..)| link.scan());
                     events.push(PadEvent::Back(id));
@@ -1754,6 +1764,27 @@ impl Game<'_> {
 #[cfg(test)]
 mod one_reader_tests {
     use super::*;
+
+    #[test]
+    fn raw_extra_buttons_remain_independent_without_sdl_pairing() {
+        for product in [0x1205, 0x1302, 0x1303] {
+            let mut players = [PadState::default(); 2];
+            for (player, code) in [(0, 12), (1, 13), (0, 14), (1, 15)] {
+                players[player].set(raw_extra(0x28de, product, code).unwrap(), true);
+            }
+            for button in [Button::R4, Button::R5] {
+                assert!(players[0].held(button) && !players[1].held(button));
+            }
+            for button in [Button::L4, Button::L5] {
+                assert!(players[1].held(button) && !players[0].held(button));
+            }
+        }
+        assert_eq!(raw_extra(0x057e, 0x2069, 20), Some(Button::C));
+        assert_eq!(raw_extra(0x057e, 0x2069, 19), Some(Button::GL));
+        assert_eq!(raw_extra(0x057e, 0x2069, 18), Some(Button::GR));
+        assert_eq!(raw_extra(0x057e, 0x2009, 18), None);
+        assert_eq!(raw_extra(0x28de, 0x11ff, 12), None);
+    }
 
     /// Whether a machine can open gilrs at all; a test without it has nothing to check.
     fn reader() -> Option<gilrs::Gilrs> {
