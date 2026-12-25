@@ -21,7 +21,9 @@ struct SteamSdl {
     targets: HashMap<gilrs::GamepadId, (Option<u16>, Option<u16>)>,
     unmatched: HashSet<gilrs::GamepadId>,
     reported: HashSet<gilrs::GamepadId>,
-    solo: Option<(JoystickId, Gamepad, Option<Joystick>)>,
+    solo: Vec<(JoystickId, Gamepad, Option<Joystick>)>,
+    selected: Option<JoystickId>,
+    solo_scan: Option<Instant>,
     histories: HashMap<JoystickId, History>,
     scan_pending: bool,
     last_retry: Instant,
@@ -61,7 +63,9 @@ impl SteamSdl {
             targets: HashMap::new(),
             unmatched: HashSet::new(),
             reported: HashSet::new(),
-            solo: None,
+            solo: Vec::new(),
+            selected: None,
+            solo_scan: None,
             histories: HashMap::new(),
             scan_pending: true,
             last_retry: Instant::now(),
@@ -103,6 +107,7 @@ impl SteamSdl {
             return;
         };
         if let Ok(pad) = self.gamepad.open(sdl_id) {
+            self.solo.retain(|(key, _, _)| *key != sdl_id);
             self.reported.remove(&id);
             let raw = self
                 ._sdl
@@ -132,6 +137,7 @@ impl SteamSdl {
     // any reader asks for a final state, even when gilrs has no events.
     fn pump(&mut self) {
         self.gamepad.update();
+        self.solo.retain(|(_, pad, _)| pad.connected());
         self.histories.retain(|id, _| {
             self.pads
                 .values()
@@ -144,6 +150,7 @@ impl SteamSdl {
         for event in self.events.poll_iter() {
             match event {
                 Event::GamepadAdded { .. } | Event::GamepadRemoved { .. } => {
+                    self.solo_scan = None;
                     self.scan_pending = true;
                     self.unmatched.clear();
                 }
@@ -193,56 +200,101 @@ impl SteamSdl {
         Some(history.live)
     }
 
-    fn state_any(
-        &mut self,
-        seen: &mut Seen,
-        peaks: &mut [[f32; 2]; 2],
-    ) -> Option<(PadState, String, u16, u16)> {
-        let current = self.solo.as_ref().and_then(|(id, pad, _)| {
-            pad.connected()
-                .then_some((*id, pad.vendor_id()?, pad.product_id()?))
-        });
-        let (sdl_id, vendor, product) = current.or_else(|| {
-            self.gamepad.gamepads().ok()?.into_iter().find_map(|id| {
-                let vendor = self.gamepad.vendor_for_id(id)?;
-                let product = self.gamepad.product_for_id(id)?;
-                (is_steam_physical(Some(vendor), Some(product))
-                    || is_switch_2(Some(vendor), Some(product)))
-                .then_some((id, vendor, product))
-            })
-        })?;
-        if self
-            .solo
-            .as_ref()
-            .is_none_or(|(id, pad, _)| *id != sdl_id || !pad.connected())
-        {
+    // Keep every candidate open so SDL reports short taps even on an idle pad.
+    fn scan_solo(&mut self) {
+        if self.solo_scan.is_some_and(|at| at.elapsed() < RETRY_DELAY) {
+            return;
+        }
+        self.solo_scan = Some(Instant::now());
+        let Ok(ids) = self.gamepad.gamepads() else {
+            return;
+        };
+        for sdl_id in ids {
+            if self
+                .pads
+                .values()
+                .chain(self.solo.iter())
+                .any(|(key, _, _)| *key == sdl_id)
+            {
+                continue;
+            }
+            let (Some(vendor), Some(product)) = (
+                self.gamepad.vendor_for_id(sdl_id),
+                self.gamepad.product_for_id(sdl_id),
+            ) else {
+                continue;
+            };
+            if !is_steam_physical(Some(vendor), Some(product))
+                && !is_switch_2(Some(vendor), Some(product))
+            {
+                continue;
+            }
+            let Ok(pad) = self.gamepad.open(sdl_id) else {
+                continue;
+            };
             log::info!(
                 "SDL controller connected: {} ({vendor:04x}:{product:04x})",
                 self.gamepad
                     .name_for_id(sdl_id)
                     .unwrap_or_else(|_| "Steam/Switch controller".to_owned())
             );
-            let pad = self.gamepad.open(sdl_id).ok()?;
             let raw = self
                 ._sdl
                 .joystick()
                 .ok()
                 .and_then(|joysticks| joysticks.open(sdl_id).ok());
-            self.solo = Some((sdl_id, pad, raw));
+            self.histories
+                .insert(sdl_id, History::new(&pad, raw.as_ref()));
+            self.solo.push((sdl_id, pad, raw));
         }
-        let (key, pad, raw) = self.solo.as_ref()?;
-        let history = self
-            .histories
-            .entry(*key)
-            .or_insert_with(|| History::new(pad, raw.as_ref()));
+    }
+
+    fn state_any(
+        &mut self,
+        seen: &mut Seen,
+        peaks: &mut [[f32; 2]; 2],
+    ) -> Option<(PadState, String, u16, u16)> {
+        self.scan_solo();
+        let mut candidates = self.solo.iter().chain(self.pads.values());
+        self.selected = select_pad(
+            self.selected,
+            candidates
+                .clone()
+                .filter_map(|(id, _, _)| Some((*id, self.histories.get(id)?))),
+        );
+        let key = self.selected?;
+        let (_, pad, _) = candidates.find(|(id, _, _)| *id == key)?;
+        let history = self.histories.get(&key)?;
         history.replay(seen, peaks, None);
         Some((
             history.live,
             pad.name().unwrap_or_else(|| "Steam Controller".into()),
-            vendor,
-            product,
+            pad.vendor_id()?,
+            pad.product_id()?,
         ))
     }
+}
+
+fn select_pad<'a>(
+    current: Option<JoystickId>,
+    candidates: impl Iterator<Item = (JoystickId, &'a History)>,
+) -> Option<JoystickId> {
+    // Retain the current pad on ties, but never let an idle one block input.
+    let mut active = None;
+    let mut idle = None;
+    for (id, history) in candidates {
+        if super::meaningful_input(history.live)
+            || history.samples.iter().copied().any(super::meaningful_input)
+        {
+            if Some(id) == current {
+                return Some(id);
+            }
+            active.get_or_insert(id);
+        } else if Some(id) == current {
+            idle = current;
+        }
+    }
+    active.or(idle)
 }
 
 fn buttons(triton: bool, switch: bool, mut button: impl FnMut(SdlButton, Button)) {
@@ -424,7 +476,9 @@ pub(super) fn pump() {
 pub(super) fn forget(id: gilrs::GamepadId) {
     READER.with(|reader| {
         if let Some(sdl) = reader.borrow_mut().0.as_mut() {
-            sdl.pads.remove(&id);
+            if sdl.pads.remove(&id).is_some() {
+                sdl.solo_scan = None;
+            }
             sdl.targets.remove(&id);
             sdl.unmatched.remove(&id);
             sdl.reported.remove(&id);
@@ -517,6 +571,31 @@ fn trigger(value: i16) -> f32 {
 mod tests {
     use super::*;
     use horizon_client::gamepad::Taps;
+
+    #[test]
+    fn idle_steam_pad_does_not_block_a_second_switch_pad() {
+        let steam = JoystickId::new(1);
+        let switch = JoystickId::new(2);
+        let mut first = History::default();
+        first.live.left[0] = 0.03;
+        let mut second = History::default();
+        second.live.set(Button::GL, true);
+        for current in [None, Some(steam)] {
+            let selected = select_pad(current, [(steam, &first), (switch, &second)].into_iter());
+            assert!(selected == Some(switch));
+        }
+        // A tap that ended before the next poll can also take over.
+        second.live = PadState::default();
+        let mut tap = PadState::default();
+        tap.set(Button::South, true);
+        first.samples.push(tap);
+        let selected = select_pad(
+            Some(switch),
+            [(steam, &first), (switch, &second)].into_iter(),
+        );
+        assert!(selected == Some(steam));
+        assert!(select_pad(selected, [(switch, &second)].into_iter()).is_none());
+    }
 
     #[test]
     fn queued_tap_and_stick_excursion_survive_a_neutral_final_sample() {
