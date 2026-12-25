@@ -7,6 +7,7 @@ use horizon_client::gamepad::{Button, PadState, Seen};
 use sdl3::event::Event;
 use sdl3::gamepad::{Axis, Button as SdlButton, Gamepad};
 use sdl3::joystick::{Joystick, JoystickId};
+pub(super) mod rumble;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
