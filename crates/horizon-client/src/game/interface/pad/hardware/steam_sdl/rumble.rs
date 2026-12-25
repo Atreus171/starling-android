@@ -1,6 +1,7 @@
 //! Output follows the SDL instance used for input, never a default gamepad.
 use super::{JoystickId, READER, SteamSdl};
 use horizon_client::gamepad::Pulse;
+use std::time::{Duration, Instant};
 
 pub(crate) fn supported(vendor: Option<u16>, product: Option<u16>) -> bool {
     matches!(
@@ -64,12 +65,18 @@ fn unique_source(key: JoystickId, mut matching: impl Iterator<Item = JoystickId>
 
 #[derive(Default)]
 pub(crate) struct Motor {
-    playing: Option<JoystickId>,
+    playing: Option<(JoystickId, Instant)>,
 }
 
 impl Motor {
     pub(crate) fn follow(&mut self, active: Option<gilrs::GamepadId>, solo: bool) {
-        let Some(playing) = self.playing else { return };
+        let Some((playing, until)) = self.playing else {
+            return;
+        };
+        if Instant::now() >= until {
+            self.playing = None;
+            return;
+        }
         let current = READER.with(|reader| {
             let reader = reader.borrow();
             let sdl = reader.0.as_ref()?;
@@ -85,12 +92,24 @@ impl Motor {
     }
 
     pub(crate) fn stop(&mut self) {
-        if let Some(key) = self.playing.take() {
+        self.stop_with(|key| {
             READER.with(|reader| {
-                if let Some(sdl) = reader.borrow_mut().0.as_mut() {
-                    sdl.write_rumble(key, (0, 0, 0));
-                }
-            });
+                reader
+                    .borrow_mut()
+                    .0
+                    .as_mut()
+                    .is_some_and(|sdl| sdl.write_rumble(key, (0, 0, 0)))
+            })
+        });
+    }
+
+    // SDL stops timed pulses itself. Retry a refused stop only until that
+    // deadline, so a stale owner cannot silence a later player's pulse.
+    fn stop_with(&mut self, write: impl FnOnce(JoystickId) -> bool) {
+        if let Some((key, until)) = self.playing
+            && (Instant::now() >= until || write(key))
+        {
+            self.playing = None;
         }
     }
 
@@ -118,12 +137,20 @@ impl Motor {
             } else {
                 return false;
             };
-            if let Some(old) = self.playing.take().filter(|&old| old != key) {
-                sdl.write_rumble(old, (0, 0, 0));
+            if self.playing.is_some_and(|(old, _)| old != key) {
+                self.stop_with(|old| sdl.write_rumble(old, (0, 0, 0)));
+                if self.playing.is_some() {
+                    return false;
+                }
             }
-            let sent = sdl.write_rumble(key, levels(pulse));
-            self.playing = sent.then_some(key);
-            sent
+            if !sdl.write_rumble(key, levels(pulse)) {
+                return false;
+            }
+            self.playing = Some((
+                key,
+                Instant::now() + Duration::from_millis(pulse.millis.into()),
+            ));
+            true
         })
     }
 }
@@ -131,6 +158,20 @@ impl Motor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routed_pulse_survives_idle_reader_release_and_retries_a_failed_stop() {
+        let mut pads = super::super::super::Pads::default();
+        let key = JoystickId::new(9);
+        pads.devices.sdl_motor.playing = Some((key, Instant::now() + Duration::from_secs(10)));
+        pads.release_hardware();
+        let motor = &mut pads.devices.sdl_motor;
+        assert!(motor.playing.is_some());
+        motor.stop_with(|_| false);
+        assert!(motor.playing.is_some());
+        motor.stop_with(|target| target == key);
+        assert!(motor.playing.is_none());
+    }
 
     #[test]
     fn a_replacement_or_second_identical_pad_never_takes_the_pulse() {

@@ -494,9 +494,9 @@ impl Pads {
     /// While several play, the router plays their rumble (`PadRouter::play_rumbles`) and sends
     /// their lightbar (`PadRouter::play_light`); adaptive triggers have no output path there yet.
     pub(in crate::game) fn release_hardware(&mut self) {
-        self.devices.sdl_motor.stop();
-        self.devices.sdl_only = false;
         if self.devices.started {
+            self.devices.sdl_motor.stop();
+            self.devices.sdl_only = false;
             // Its ids mean nothing to the next reader; the router's outlive this.
             if let Some(id) = self.devices.gilrs.take().and(self.played.pad()) {
                 self.played.gone(id);
