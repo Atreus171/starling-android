@@ -1,4 +1,5 @@
 //! Output follows the SDL instance used for input, never a default gamepad.
+use super::super::{Grips, PadId};
 use super::{JoystickId, READER, SteamSdl};
 use horizon_client::gamepad::Pulse;
 use std::time::{Duration, Instant};
@@ -66,9 +67,73 @@ fn unique_source(key: JoystickId, mut matching: impl Iterator<Item = JoystickId>
 #[derive(Default)]
 pub(crate) struct Motor {
     playing: Option<(JoystickId, Instant)>,
+    #[cfg(windows)]
+    pending: Option<(PadId, JoystickId, Pulse, Instant)>,
 }
 
 impl Motor {
+    // Both the local reader and the split-screen router own a Grips fallback.
+    // Stop only this pad's writer, and only when SDL has a usable target.
+    pub(in super::super) fn play_mapped(
+        &mut self,
+        grips: &mut Grips,
+        gilrs: &mut gilrs::Gilrs,
+        id: PadId,
+        pulse: Pulse,
+    ) -> bool {
+        #[cfg(windows)]
+        {
+            self.pending = None;
+            if horizon_dualsense::output_allowed()
+                && let Some(key) = mapped_key(gilrs, id)
+                && let Some(target) = super::super::xbox_target(gilrs, id)
+            {
+                grips.stop(|pad| pad == id);
+                // Dropping a WGI link signals its worker; it does not join it.
+                if horizon_dualsense::xbox::Link::stopping(target) {
+                    self.pending = Some((
+                        id,
+                        key,
+                        pulse,
+                        Instant::now() + Duration::from_millis(pulse.millis.into()),
+                    ));
+                    return true;
+                }
+            }
+        }
+        if self.play(Some((gilrs, id)), pulse) {
+            return true;
+        }
+        grips.play(gilrs, id, pulse);
+        false
+    }
+
+    #[cfg(windows)]
+    pub(in super::super) fn resume(
+        &mut self,
+        grips: &mut Grips,
+        gilrs: &mut gilrs::Gilrs,
+        active: Option<PadId>,
+    ) {
+        let Some((id, key, mut pulse, until)) = self.pending else {
+            return;
+        };
+        let remaining = until.saturating_duration_since(Instant::now()).as_millis() as u32;
+        if active != Some(id) || remaining == 0 || mapped_key(gilrs, id) != Some(key) {
+            self.pending = None;
+            return;
+        }
+        if super::super::xbox_target(gilrs, id).is_some_and(horizon_dualsense::xbox::Link::stopping)
+        {
+            return;
+        }
+        self.pending = None;
+        pulse.millis = remaining;
+        if !self.play(Some((gilrs, id)), pulse) {
+            grips.play(gilrs, id, pulse);
+        }
+    }
+
     pub(crate) fn follow(&mut self, active: Option<gilrs::GamepadId>, solo: bool) {
         let Some((playing, until)) = self.playing else {
             return;
@@ -92,6 +157,10 @@ impl Motor {
     }
 
     pub(crate) fn stop(&mut self) {
+        #[cfg(windows)]
+        {
+            self.pending = None;
+        }
         self.stop_with(|key| {
             READER.with(|reader| {
                 reader
@@ -153,6 +222,11 @@ impl Motor {
             true
         })
     }
+}
+
+#[cfg(windows)]
+fn mapped_key(gilrs: &gilrs::Gilrs, id: PadId) -> Option<JoystickId> {
+    READER.with(|reader| reader.borrow().0.as_ref()?.motor_key(gilrs, id))
 }
 
 #[cfg(test)]

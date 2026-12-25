@@ -1106,10 +1106,14 @@ impl PadRouter {
                 .is_some_and(|p| rumble::supported(p.vendor_id(), p.product_id()))
         {
             if !pads.devices.vibration_off {
+                #[cfg(windows)]
+                pads.devices
+                    .sdl_motor
+                    .resume(&mut self.rumbles, gilrs, Some(id));
                 for (_, pulse) in pulses {
-                    if !pads.devices.sdl_motor.play(Some((gilrs, id)), pulse) {
-                        self.rumbles.play(gilrs, id, pulse);
-                    }
+                    pads.devices
+                        .sdl_motor
+                        .play_mapped(&mut self.rumbles, gilrs, id, pulse);
                 }
             }
             return;
@@ -1483,6 +1487,13 @@ impl Game<'_> {
             let source = self.pad.source();
             let solo = self.pad.feed.is_none() && self.pad.devices.sdl_only;
             self.pad.devices.sdl_motor.follow(source, solo);
+            #[cfg(windows)]
+            if let Some(gilrs) = self.pad.devices.gilrs.as_mut() {
+                self.pad
+                    .devices
+                    .sdl_motor
+                    .resume(&mut self.pad.devices.rumbles, gilrs, source);
+            }
         }
         if self.pad.devices.vibration_off {
             self.pad.devices.rumbles.stop(|_| true);
@@ -1728,11 +1739,18 @@ impl Game<'_> {
             if !self.pad_has_window() {
                 return;
             }
-            if self.pad.devices.sdl_motor.play(Some((gilrs, id)), pulse) {
-                describe("SDL gamepad");
-            } else if let Some(gilrs) = self.pad.devices.gilrs.as_mut() {
-                describe("same-pad force feedback");
-                self.pad.devices.rumbles.play(gilrs, id, pulse);
+            if let Some(gilrs) = self.pad.devices.gilrs.as_mut() {
+                let sdl = self.pad.devices.sdl_motor.play_mapped(
+                    &mut self.pad.devices.rumbles,
+                    gilrs,
+                    id,
+                    pulse,
+                );
+                describe(if sdl {
+                    "SDL gamepad"
+                } else {
+                    "same-pad force feedback"
+                });
             }
             return;
         }
