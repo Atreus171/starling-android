@@ -557,6 +557,7 @@ impl Pads {
             }
             match event {
                 E::Connected => {
+                    steam_sdl::topology_changed(id);
                     log::info!("Controller connected: {}", describe(&gilrs.gamepad(id)));
                     // Some backends report the controllers already there as they open.
                     if !self.devices.known.contains(&id) {
@@ -575,7 +576,7 @@ impl Pads {
                     self.devices.shown_light = None;
                 }
                 E::Disconnected => {
-                    steam_sdl::forget(id);
+                    steam_sdl::topology_changed(id);
                     log::info!("Controller disconnected: {}", describe(&gilrs.gamepad(id)));
                     self.devices.known.retain(|known| *known != id);
                     self.played.gone(id);
@@ -897,7 +898,7 @@ fn special_state(gilrs: &gilrs::Gilrs, id: PadId) -> Option<PadState> {
     if !switch && !steam_sdl::is_steam_physical(pad.vendor_id(), pad.product_id()) {
         return None;
     }
-    let mut state = steam_sdl::state_for(id, pad.vendor_id(), pad.product_id())?;
+    let mut state = steam_sdl::state_for(gilrs, id, pad.vendor_id(), pad.product_id())?;
     if wgi_common(&pad) {
         // WGI and HIDAPI number the extra buttons differently. Keep the
         // working WGI layout and supplement only the three Pro buttons.
@@ -1316,7 +1317,7 @@ impl PadRouter {
                     }
                 }
                 gilrs::EventType::Disconnected => {
-                    steam_sdl::forget(id);
+                    steam_sdl::topology_changed(id);
                     log::info!("Controller disconnected: {}", describe(&gilrs.gamepad(id)));
                     // Its own output goes with it: a link on the old one buzzes nothing.
                     self.xbox.retain(|(pad, ..)| *pad != id);
@@ -1330,6 +1331,7 @@ impl PadRouter {
                     events.push(PadEvent::Gone(id));
                 }
                 gilrs::EventType::Connected => {
+                    steam_sdl::topology_changed(id);
                     log::info!("Controller connected: {}", describe(&gilrs.gamepad(id)));
                     self.xbox.iter().for_each(|(_, _, link, ..)| link.scan());
                     events.push(PadEvent::Back(id));

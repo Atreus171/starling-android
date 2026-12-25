@@ -18,14 +18,13 @@ struct SteamSdl {
     events: sdl3::EventPump,
     gamepad: sdl3::GamepadSubsystem,
     pads: HashMap<gilrs::GamepadId, (JoystickId, Gamepad, Option<Joystick>)>,
-    targets: HashMap<gilrs::GamepadId, (Option<u16>, Option<u16>)>,
+    blocked: HashSet<Model>,
     unmatched: HashSet<gilrs::GamepadId>,
     reported: HashSet<gilrs::GamepadId>,
     solo: Vec<(JoystickId, Gamepad, Option<Joystick>)>,
     selected: Option<JoystickId>,
     solo_scan: Option<Instant>,
     histories: HashMap<JoystickId, History>,
-    scan_pending: bool,
     last_retry: Instant,
 }
 
@@ -60,52 +59,65 @@ impl SteamSdl {
             events,
             gamepad,
             pads: HashMap::new(),
-            targets: HashMap::new(),
+            blocked: HashSet::new(),
             unmatched: HashSet::new(),
             reported: HashSet::new(),
             solo: Vec::new(),
             selected: None,
             solo_scan: None,
             histories: HashMap::new(),
-            scan_pending: true,
             last_retry: Instant::now(),
         })
     }
 
-    fn find_pad(&mut self, id: gilrs::GamepadId, vendor: Option<u16>, product: Option<u16>) {
-        if self.pads.get(&id).is_some_and(|(_, pad, _)| {
-            pad.connected()
-                && pad.vendor_id() == vendor
-                && (product.is_none() || pad.product_id() == product)
-        }) {
-            self.scan_pending = false;
-            return;
-        }
+    fn topology_changed(&mut self) {
+        // A previously unique match can become ambiguous on either backend.
+        self.pads.clear();
+        self.unmatched.clear();
+        self.blocked.clear();
+        self.solo_scan = None;
+    }
+
+    fn find_pad(
+        &mut self,
+        gilrs: &gilrs::Gilrs,
+        id: gilrs::GamepadId,
+        vendor: Option<u16>,
+        product: Option<u16>,
+    ) {
         self.pads.remove(&id);
         self.unmatched.remove(&id);
-        self.scan_pending = false;
         self.pads.retain(|_, (_, pad, _)| pad.connected());
-        let occupied: Vec<_> = self.pads.values().map(|(id, _, _)| *id).collect();
-        let Some(sdl_id) = self
-            .gamepad
-            .gamepads()
-            .ok()
-            .into_iter()
-            .flatten()
-            .find(|&sdl_id| {
-                !occupied.contains(&sdl_id)
-                    && self.gamepad.vendor_for_id(sdl_id) == vendor
-                    && (product.is_none() || self.gamepad.product_for_id(sdl_id) == product)
-            })
-        else {
+        let target = (vendor, product);
+        let matched = unique_match(
+            target,
+            gilrs
+                .gamepads()
+                .map(|(_, p)| (p.vendor_id(), p.product_id())),
+            self.gamepad
+                .gamepads()
+                .ok()
+                .into_iter()
+                .flatten()
+                .map(|key| {
+                    (
+                        key,
+                        (
+                            self.gamepad.vendor_for_id(key),
+                            self.gamepad.product_for_id(key),
+                        ),
+                    )
+                }),
+        );
+        let Some(sdl_id) = matched else {
+            self.blocked.insert(target);
             if self.reported.insert(id) {
-                log::warn!(
-                    "SDL controller not found for gilrs device {vendor:04x?}:{product:04x?}; using gilrs until SDL finds it"
-                );
+                log::warn!("No unique SDL match for {vendor:04x?}:{product:04x?}; using gilrs");
             }
             self.unmatched.insert(id);
             return;
         };
+        self.blocked.remove(&target);
         if let Ok(pad) = self.gamepad.open(sdl_id) {
             self.solo.retain(|(key, _, _)| *key != sdl_id);
             self.reported.remove(&id);
@@ -147,15 +159,17 @@ impl SteamSdl {
         for history in self.histories.values_mut() {
             history.samples.clear();
         }
+        let mut changed = false;
         for event in self.events.poll_iter() {
             match event {
                 Event::GamepadAdded { .. } | Event::GamepadRemoved { .. } => {
-                    self.solo_scan = None;
-                    self.scan_pending = true;
-                    self.unmatched.clear();
+                    changed = true;
                 }
                 _ => record_event(&mut self.histories, event),
             }
+        }
+        if changed {
+            self.topology_changed();
         }
         for (id, pad, raw) in self.pads.values().chain(self.solo.iter()) {
             if let Some(history) = self.histories.get_mut(id) {
@@ -167,16 +181,11 @@ impl SteamSdl {
     /// The final sample for the pad matching the gilrs device.
     fn state_for(
         &mut self,
+        gilrs: &gilrs::Gilrs,
         id: gilrs::GamepadId,
         vendor: Option<u16>,
         product: Option<u16>,
     ) -> Option<PadState> {
-        let target = (vendor, product);
-        if self.targets.insert(id, target) != Some(target) {
-            self.unmatched.remove(&id);
-            self.reported.remove(&id);
-            self.scan_pending = true;
-        }
         if !self.unmatched.is_empty() && self.last_retry.elapsed() >= RETRY_DELAY {
             self.unmatched.clear();
             self.last_retry = Instant::now();
@@ -186,8 +195,8 @@ impl SteamSdl {
                 && pad.vendor_id() == vendor
                 && (product.is_none() || pad.product_id() == product)
         });
-        if self.scan_pending || (!mapped && !self.unmatched.contains(&id)) {
-            self.find_pad(id, vendor, product);
+        if !mapped && !self.unmatched.contains(&id) {
+            self.find_pad(gilrs, id, vendor, product);
         }
         let (key, pad, raw) = self.pads.get(&id)?;
         if vendor != pad.vendor_id() || product.is_some() && product != pad.product_id() {
@@ -260,6 +269,7 @@ impl SteamSdl {
             self.selected,
             candidates
                 .clone()
+                .filter(|(_, pad, _)| !self.blocked.contains(&(pad.vendor_id(), pad.product_id())))
                 .filter_map(|(id, _, _)| Some((*id, self.histories.get(id)?))),
         );
         let key = self.selected?;
@@ -273,6 +283,23 @@ impl SteamSdl {
             pad.product_id()?,
         ))
     }
+}
+
+type Model = (Option<u16>, Option<u16>);
+
+// VID/PID identifies a model, not an individual pad. Neither enumeration
+// order nor a free slot establishes which player's controller SDL opened.
+fn unique_match(
+    target: Model,
+    gilrs: impl Iterator<Item = Model>,
+    sdl: impl Iterator<Item = (JoystickId, Model)>,
+) -> Option<JoystickId> {
+    if target.0.is_none() || target.1.is_none() || gilrs.filter(|&m| m == target).count() != 1 {
+        return None;
+    }
+    let mut matches = sdl.filter(|&(_, model)| model == target);
+    let (id, _) = matches.next()?;
+    matches.next().is_none().then_some(id)
 }
 
 fn select_pad<'a>(
@@ -473,14 +500,10 @@ pub(super) fn pump() {
     });
 }
 
-pub(super) fn forget(id: gilrs::GamepadId) {
+pub(super) fn topology_changed(id: gilrs::GamepadId) {
     READER.with(|reader| {
         if let Some(sdl) = reader.borrow_mut().0.as_mut() {
-            if sdl.pads.remove(&id).is_some() {
-                sdl.solo_scan = None;
-            }
-            sdl.targets.remove(&id);
-            sdl.unmatched.remove(&id);
+            sdl.topology_changed();
             sdl.reported.remove(&id);
         }
     });
@@ -514,6 +537,7 @@ pub(super) fn replay(
 }
 
 pub(super) fn state_for(
+    gilrs: &gilrs::Gilrs,
     id: gilrs::GamepadId,
     vendor: Option<u16>,
     product: Option<u16>,
@@ -530,7 +554,7 @@ pub(super) fn state_for(
         }
         reader
             .as_mut()
-            .and_then(|reader| reader.state_for(id, vendor, product))
+            .and_then(|reader| reader.state_for(gilrs, id, vendor, product))
     })
 }
 
@@ -571,6 +595,32 @@ fn trigger(value: i16) -> f32 {
 mod tests {
     use super::*;
     use horizon_client::gamepad::Taps;
+
+    #[test]
+    fn identical_pads_stay_on_gilrs_until_both_lists_are_unambiguous() {
+        let model = (Some(0x057e), Some(0x2069));
+        let other = (Some(0x28de), Some(0x1302));
+        let a = JoystickId::new(1);
+        let b = JoystickId::new(2);
+        for order in [[a, b], [b, a]] {
+            for count in [1, 2] {
+                let devices = order.into_iter().map(|id| (id, model));
+                assert!(
+                    unique_match(model, [model, model].into_iter().take(count), devices).is_none()
+                );
+            }
+        }
+        assert!(
+            unique_match(model, [model, model].into_iter(), [(b, model)].into_iter()).is_none()
+        );
+        assert!(
+            unique_match(
+                model,
+                [model, other].into_iter(),
+                [(a, other), (b, model)].into_iter()
+            ) == Some(b)
+        );
+    }
 
     #[test]
     fn idle_steam_pad_does_not_block_a_second_switch_pad() {
