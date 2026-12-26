@@ -161,22 +161,23 @@ impl Motor {
         {
             self.pending = None;
         }
-        self.stop_with(|key| {
-            READER.with(|reader| {
-                reader
-                    .borrow_mut()
-                    .0
-                    .as_mut()
-                    .is_some_and(|sdl| sdl.write_rumble(key, (0, 0, 0)))
-            })
+        let Some((key, _)) = self.playing else {
+            return;
+        };
+        READER.with(|reader| {
+            if let Some(sdl) = reader.borrow_mut().0.as_mut() {
+                let newest = sdl.pulses.get(&key).copied();
+                self.stop_with(newest, |key| sdl.write_rumble(key, (0, 0, 0)));
+            }
         });
     }
 
     // SDL stops timed pulses itself. Retry a refused stop only until that
-    // deadline, so a stale owner cannot silence a later player's pulse.
-    fn stop_with(&mut self, write: impl FnOnce(JoystickId) -> bool) {
+    // deadline, and only while the controller's `newest` pulse is this one:
+    // a stale owner must not silence a later player's pulse.
+    fn stop_with(&mut self, newest: Option<Instant>, write: impl FnOnce(JoystickId) -> bool) {
         if let Some((key, until)) = self.playing
-            && (Instant::now() >= until || write(key))
+            && (Instant::now() >= until || newest != Some(until) || write(key))
         {
             self.playing = None;
         }
@@ -206,8 +207,11 @@ impl Motor {
             } else {
                 return false;
             };
-            if self.playing.is_some_and(|(old, _)| old != key) {
-                self.stop_with(|old| sdl.write_rumble(old, (0, 0, 0)));
+            if let Some((old, _)) = self.playing
+                && old != key
+            {
+                let newest = sdl.pulses.get(&old).copied();
+                self.stop_with(newest, |old| sdl.write_rumble(old, (0, 0, 0)));
                 if self.playing.is_some() {
                     return false;
                 }
@@ -215,10 +219,9 @@ impl Motor {
             if !sdl.write_rumble(key, levels(pulse)) {
                 return false;
             }
-            self.playing = Some((
-                key,
-                Instant::now() + Duration::from_millis(pulse.millis.into()),
-            ));
+            let until = Instant::now() + Duration::from_millis(pulse.millis.into());
+            sdl.pulses.insert(key, until);
+            self.playing = Some((key, until));
             true
         })
     }
@@ -237,14 +240,34 @@ mod tests {
     fn routed_pulse_survives_idle_reader_release_and_retries_a_failed_stop() {
         let mut pads = super::super::super::Pads::default();
         let key = JoystickId::new(9);
-        pads.devices.sdl_motor.playing = Some((key, Instant::now() + Duration::from_secs(10)));
+        let until = Instant::now() + Duration::from_secs(10);
+        pads.devices.sdl_motor.playing = Some((key, until));
         pads.release_hardware();
         let motor = &mut pads.devices.sdl_motor;
         assert!(motor.playing.is_some());
-        motor.stop_with(|_| false);
+        motor.stop_with(Some(until), |_| false);
         assert!(motor.playing.is_some());
-        motor.stop_with(|target| target == key);
+        motor.stop_with(Some(until), |target| target == key);
         assert!(motor.playing.is_none());
+    }
+
+    #[test]
+    fn a_retried_stop_leaves_another_players_newer_pulse_playing() {
+        let key = JoystickId::new(9);
+        let [first, second] = [5, 10].map(|secs| Instant::now() + Duration::from_secs(secs));
+        let [mut old, mut new]: [Motor; 2] = Default::default();
+        old.playing = Some((key, first));
+        old.stop_with(Some(first), |_| false);
+        assert!(old.playing.is_some());
+        new.playing = Some((key, second));
+        old.stop_with(Some(second), |_| panic!("silenced the newer pulse"));
+        assert!(old.playing.is_none());
+        let mut stopped = false;
+        new.stop_with(Some(second), |target| {
+            stopped = target == key;
+            stopped
+        });
+        assert!(stopped && new.playing.is_none());
     }
 
     #[test]

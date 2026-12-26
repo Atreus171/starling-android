@@ -23,6 +23,8 @@ struct SteamSdl {
     unmatched: HashSet<gilrs::GamepadId>,
     reported: HashSet<gilrs::GamepadId>,
     solo: Vec<(JoystickId, Gamepad, Option<Joystick>)>,
+    /// When the newest pulse sent to each controller ends (`rumble::Motor::stop_with`).
+    pulses: HashMap<JoystickId, Instant>,
     selected: Option<JoystickId>,
     solo_scan: Option<Instant>,
     histories: HashMap<JoystickId, History>,
@@ -65,6 +67,7 @@ impl SteamSdl {
             unmatched: HashSet::new(),
             reported: HashSet::new(),
             solo: Vec::new(),
+            pulses: HashMap::new(),
             selected: None,
             solo_scan: None,
             histories: HashMap::new(),
