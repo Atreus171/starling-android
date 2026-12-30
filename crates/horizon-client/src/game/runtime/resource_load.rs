@@ -230,6 +230,11 @@ pub(super) struct GameplayTables {
     /// sources. `None` when they came from the snapshot: the behaviours then
     /// load by themselves, from their own snapshot or the sources.
     pub(super) behaviour_sources: Option<BehaviourSources>,
+    /// The stamps of the files read for `behaviour_sources` and, from
+    /// [`load_core`], for the collision table, from before they were: the
+    /// behaviours' snapshot is only stored if they still hold. `None` when a
+    /// file had none.
+    pub(super) behaviours_read: Option<horizon_world::level::data::snapshots::SourceStamps>,
     pub(super) facts: BlockFacts,
     pub(super) light: LightTables,
     pub(super) motion: MotionResources,
@@ -393,8 +398,11 @@ pub(super) fn load_core(
                     .map_err(|e| e.to_string())
             });
             let collision = Step::spawn(scope, parallel, "collision", || {
-                startup::time("core.collision", || collisions::load(root, registry))
-                    .map_err(|e| e.to_string())
+                startup::time("core.collision", || {
+                    let read = horizon_world::level::data::snapshots::collision_stamps(root).ok();
+                    collisions::load(root, registry).map(|table| (table, read))
+                })
+                .map_err(|e| e.to_string())
             });
             let gameplay = gameplay_tables(root, assets, parallel, progress, occlusion);
             (
@@ -412,7 +420,12 @@ pub(super) fn load_core(
         Ok(render) => render,
         Err(e) => return Ok(Err(e)),
     };
-    let gameplay = gameplay?;
+    let mut gameplay = gameplay?;
+    let (collision, collision_read) = collision?;
+    gameplay.behaviours_read = gameplay
+        .behaviours_read
+        .zip(collision_read)
+        .map(|(read, collision)| [read, collision].concat());
     progress.set(3);
     Ok(Ok(CoreTables {
         item_data,
@@ -423,7 +436,7 @@ pub(super) fn load_core(
         environment: environment?,
         visibility: visibility?,
         item_renderer: item_renderer?,
-        collision: Arc::new(collision?),
+        collision: Arc::new(collision),
         assets,
         render,
     }))
@@ -440,6 +453,7 @@ pub(super) fn gameplay_tables(
     let facts_step = startup::step("core.block_facts");
     // The game folder's snapshot when it matches this build and these
     // sources: parsing the two documents below is most of this step.
+    let mut behaviours_read = Some(Vec::new());
     let (facts, behaviour_sources) = match BlockFacts::load_snapshot(root, assets.registry) {
         Some(facts) => (facts, None),
         None => {
@@ -460,6 +474,7 @@ pub(super) fn gameplay_tables(
             if let Some(stamps_before) = &stamps_before {
                 facts.store_snapshot(root, assets.registry, stamps_before);
             }
+            behaviours_read = stamps_before;
             (facts, Some((behaviour_json, gameplay_projection)))
         }
     };
@@ -485,21 +500,21 @@ pub(super) fn gameplay_tables(
             let declared = mod_api::__private::attribute_declarations();
             if !declared.is_empty() {
                 motion.attributes =
-                    std::sync::Arc::new(with_mod_attributes(&motion.attributes, declared)?);
+                    std::sync::Arc::new(with_mod_attributes(&motion.attributes, &declared)?);
             }
             // arismoko/horizon#3728: then the bounds mods widen, on vanilla's attributes and
             // the declared ones alike, before anything reads a definition.
             let widenings = mod_api::__private::attribute_bounds_widenings();
             if !widenings.is_empty() {
                 motion.attributes =
-                    std::sync::Arc::new(with_mod_widened_bounds(&motion.attributes, widenings)?);
+                    std::sync::Arc::new(with_mod_widened_bounds(&motion.attributes, &widenings)?);
             }
             // arismoko/horizon#845: a mod's declared attribute sets
             // (`EntityAttributeCreationEvent`) become their entity types' rows
             // in the live attribute map's catalog — the one record the mob
             // logic and the attribute sync read (arismoko/horizon#1493) — built from the
             // template's row, as the type's content row is.
-            for declaration in mod_api::__private::entity_attribute_declarations() {
+            for declaration in mod_api::__private::entity_attribute_declarations().iter() {
                 motion.attributes = std::sync::Arc::new(
                     motion
                         .attributes
@@ -520,7 +535,7 @@ pub(super) fn gameplay_tables(
             if !modifications.is_empty() {
                 motion.attributes = std::sync::Arc::new(with_mod_attribute_additions(
                     &motion.attributes,
-                    modifications,
+                    &modifications,
                 )?);
             }
             Ok::<_, Box<dyn std::error::Error>>(motion)
@@ -532,6 +547,7 @@ pub(super) fn gameplay_tables(
         light: light?,
         motion: motion?,
         behaviour_sources,
+        behaviours_read,
         facts,
     })
 }
@@ -879,6 +895,7 @@ pub(super) fn load_resources_with_source(
         gameplay:
             GameplayTables {
                 behaviour_sources,
+                behaviours_read,
                 facts,
                 light,
                 motion,
@@ -917,26 +934,55 @@ pub(super) fn load_resources_with_source(
         // declare their custom statistics, attributes, game rules, general entity types and
         // data component types outside it.
         let builtin = horizon_client::lan::data::with_custom_stats(Builtin::load(&path)?);
-        let declared_attributes = mod_api::__private::attribute_declarations()
+        let declared_attributes = mod_api::__private::attribute_declarations();
+        let declared_attributes = declared_attributes
             .iter()
             .map(|declared| declared.id.as_str());
-        let declared_game_rules = mod_api::__private::game_rules()
+        let declared_game_rules = mod_api::__private::game_rules();
+        let declared_game_rules = declared_game_rules
             .iter()
             .map(|declared| declared.name.as_str());
-        let declared_entities = mod_api::__private::general_entity_type_declarations()
+        let declared_entities = mod_api::__private::general_entity_type_declarations();
+        let declared_entities = declared_entities
             .iter()
             .map(|declared| declared.id.as_str());
         let custom_components = horizon_protocol::item::custom::entries().map(|(_, name)| name);
-        let mut namespaces = persistent_registry_namespaces(
-            &builtin,
-            declared_attributes
-                .chain(declared_game_rules)
-                .chain(declared_entities)
-                .chain(custom_components),
-        );
-        namespaces.extend(level_mods::registry_entry_namespaces(
-            resolved.data_changes(),
-        ));
+        let declared: Vec<&str> = declared_attributes
+            .chain(declared_game_rules)
+            .chain(declared_entities)
+            .chain(custom_components)
+            .collect();
+        let mut namespaces = persistent_registry_namespaces(&builtin, declared.iter().copied());
+        let data_namespaces = level_mods::registry_entry_namespaces(resolved.data_changes());
+        // The mods' `without_mod` replacements, against everything registered.
+        if let Some(replacements) = level_mods::replacements() {
+            let registry = assets.registry;
+            let blocks = (0..registry.len() as u32)
+                .filter_map(|id| registry.state(horizon_world::registry::BlockStateId(id)))
+                .map(|state| state.name.as_str());
+            let items = (builtin.get("minecraft:item"))
+                .into_iter()
+                .flat_map(|ids| ids.names.iter().map(String::as_str));
+            // Any other registered content of a namespace has nothing to stand in for it.
+            let other_names = (PERSISTENT_REGISTRIES.iter())
+                .filter(|name| **name != "minecraft:item")
+                .filter_map(|name| builtin.get(name))
+                .flat_map(|ids| ids.names.iter().map(String::as_str))
+                .chain(declared.iter().copied());
+            let mut others = level_mods::mod_namespaces(other_names);
+            others.extend(data_namespaces.iter().cloned());
+            let resolved = replacements.resolve(blocks, items, others.iter().map(String::as_str));
+            // The block entity data stays, but another type of block cannot use it.
+            for (id, to) in &resolved.blocks {
+                if let Some(kind) = level_mods::unreadable_block_entity(id, to) {
+                    log::warn!(
+                        "Horizon: {id}: without_mod: {to} has no {kind} block entity, so it cannot use what {id} holds"
+                    );
+                }
+            }
+            level_mods::set_replacements(Some(resolved));
+        }
+        namespaces.extend(data_namespaces);
         namespaces.sort();
         namespaces.dedup();
         level_mods::set_registry_namespaces(Some(namespaces));
@@ -1043,6 +1089,7 @@ pub(super) fn load_resources_with_source(
                     &resources,
                     &assets,
                     behaviour_sources.as_ref(),
+                    behaviours_read.as_ref(),
                     entity_models.as_deref(),
                     item_defaults.as_ref(),
                     visibility,
@@ -1078,6 +1125,7 @@ pub(super) fn load_resources_with_source(
             &resources,
             &assets,
             behaviour_sources.as_ref(),
+            behaviours_read.as_ref(),
             entity_models.as_deref(),
             item_defaults.as_ref(),
             visibility,

@@ -1185,6 +1185,19 @@ struct Link {
 }
 
 impl Compiled {
+    /// A library whose recorded inputs are `build`, for tests of what links it.
+    #[cfg(test)]
+    pub(super) fn built_from(build: &str) -> Self {
+        Self {
+            path: PathBuf::new(),
+            link: Link {
+                identity: String::new(),
+                sha256: String::new(),
+                build: build.to_owned(),
+            },
+        }
+    }
+
     pub(super) fn hash_link(&self, hash: &mut Sha256) {
         hash.update(&self.link.build);
         hash.update(&self.link.sha256);
@@ -1398,7 +1411,7 @@ pub fn compiling(id: &str) -> String {
 /// builds, with which crates, the cargo arguments, the compiler plan or how it stages. A build
 /// made by other rules is not used again, neither cargo's output nor the finished one: the next
 /// Play builds anew, and a mod those rules left out gets its chance.
-pub(crate) const RULES: u32 = 4;
+pub(crate) const RULES: u32 = 5;
 
 /// The folder a registry build's cargo output is kept in, under `native/prebuilt-build`: one per
 /// game build, Rust toolchain and launcher settings ([`RULES`]). Inside one, cargo's

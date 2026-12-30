@@ -266,7 +266,6 @@
   "Created {name}": "{name} erstellt",
   "Creating…": "Wird erstellt…",
   "Creative": "Kreativ",
-  "CurseForge (coming soon)": "CurseForge (demnächst)",
   "Dark": "Dunkel",
   "Dark by default. System follows your computer's light or dark.": "Standardmäßig dunkel. System folgt dem hellen oder dunklen Modus deines Geräts.",
   "Data collection": "Datenerfassung",
@@ -889,7 +888,6 @@
   "Restoring replaces the world with this backup. The world as it is now isn't deleted: it's moved into the backups folder. A running server stops and starts again with the restored world.": "Wiederherstellen ersetzt die Welt durch dieses Backup. Die aktuelle Welt wird nicht gelöscht, sondern in den Backup-Ordner verschoben. Ein laufender Server stoppt und startet mit der wiederhergestellten Welt neu.",
   "Retry": "Erneut versuchen",
   "Reusing patched game source": "Gepatchter Spielquellcode wird wiederverwendet",
-  "Roadmap": "Roadmap",
   "Run `horizon-launcher install latest` to get one.": "Führe `horizon-launcher install latest` aus, um eine zu bekommen.",
   "Run the game through": "Spiel starten über",
   "Running": "Läuft",
@@ -1215,7 +1213,6 @@
   "not found": "nicht gefunden",
   "not listed": "not listed",
   "on the dedicated GPU": "auf der dedizierten GPU",
-  "only on CurseForge (CurseForge downloads coming soon: choose your installed instance instead)": "nur auf CurseForge (CurseForge-Downloads folgen bald: wähle stattdessen deine installierte Instanz)",
   "optimization": "Optimierung",
   "played by {names}": "gespielt von {names}",
   "realistic": "Realistisch",
@@ -1418,5 +1415,9 @@
   "Asking your router to open the port…": "Dein Router wird gebeten, den Port zu öffnen…",
   "The port is opened once the server runs.": "Der Port wird geöffnet, sobald der Server läuft.",
   "This computer has no private network address, so there is no router to ask.": "Dieser Computer hat keine private Netzwerkadresse, daher gibt es keinen Router, der gefragt werden kann.",
-  "Finding the mod that stops the build": "Suche den Mod, an dem der Build scheitert"
+  "Finding the mod that stops the build": "Suche den Mod, an dem der Build scheitert",
+  "Cargo needs one version of {crate} for these mods, but none of their pinned versions meets all the requirements ({requirements}). The authors need to agree on a version.": "Cargo benötigt für diese Mods eine gemeinsame Version von {crate}, aber keine der festgelegten Versionen erfüllt alle Anforderungen ({requirements}). Die Autoren müssen sich auf eine Version einigen.",
+  "Cargo.lock: {crate} {version} does not meet the mods' requirements.": "Cargo.lock: {crate} {version} erfüllt die Anforderungen der Mods nicht.",
+  "{mod}: Cargo.lock does not declare {crate} {version} as a dependency of {parent}.": "{mod}: Cargo.lock führt {crate} {version} nicht als Abhängigkeit von {parent} auf.",
+  "No installed mod supplies the locked dependencies of {crate} {version}.": "Keine installierte Mod stellt die festgelegten Abhängigkeiten von {crate} {version} bereit."
 }

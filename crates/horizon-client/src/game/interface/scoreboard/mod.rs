@@ -101,6 +101,9 @@ impl EntityHolderCache {
 #[derive(Default)]
 pub(super) struct ScoreState {
     pub board: Scoreboard,
+    /// Last received world assignment under a temporary presentation. Keep only the identity:
+    /// removing the original objective or replacing the connection cannot revive it by name.
+    covered_slots: std::collections::BTreeMap<String, u64>,
     /// `/data ... storage`.
     pub storage: horizon_client::command_storage::CommandStorage,
     pub stopwatches: horizon_client::stopwatches::Stopwatches,
@@ -108,6 +111,9 @@ pub(super) struct ScoreState {
     recorded: Recorded,
     entity_holders: EntityHolderCache,
 }
+
+#[path = "client_snapshot.rs"]
+mod client_snapshot;
 
 impl ScoreState {
     pub(in crate::game) fn entity_holder_uuids(&mut self) -> &HashSet<[i32; 4]> {
@@ -241,13 +247,13 @@ impl Game<'_> {
     ) {
         self.score.loaded = true;
         if let Some(b) = board
-            && self.score.board != *b
+            && !self.score.board.same_snapshot(b)
         {
             self.score.board.clone_from(b);
             self.sync_hub_teams();
         }
         if let Some(s) = storage
-            && !self.score.storage.same_contents(s)
+            && !self.score.storage.same_snapshot(s)
         {
             self.score.storage.clone_from(s);
         }
@@ -884,8 +890,13 @@ impl Game<'_> {
             _ => uuid_text(root),
         })
     }
+    /// The acting player's team: a server's client is in it by its profile name.
     pub(super) fn player_team(&self) -> Option<&sb::Team> {
-        self.score.board.players_team(self.acting_player_name())
+        let name = match &self.remote {
+            Some(r) => r.profile_name.as_str(),
+            None => self.acting_player_name(),
+        };
+        self.score.board.players_team(name)
     }
     /// The teams of the player and of the mobs on one (empty without teams).
     pub(super) fn mob_teams(&self) -> horizon_client::mobs::Teams<'_> {
@@ -1059,13 +1070,8 @@ impl Game<'_> {
         if board.display.is_empty() {
             return None;
         }
-        // A server's client is in its team by its profile name.
-        let name = self
-            .remote
-            .as_ref()
-            .map_or(PLAYER_NAME, |r| r.profile_name.as_str());
-        let team_slot = board
-            .players_team(name)
+        let team_slot = self
+            .player_team()
             .and_then(|t| t.color.as_ref())
             .map(|c| format!("sidebar.team.{c}"))
             .and_then(|slot| board.display_objective(&slot));

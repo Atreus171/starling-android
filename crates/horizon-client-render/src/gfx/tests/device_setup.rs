@@ -273,20 +273,21 @@ fn software_occlusion_culling_is_opt_in() {
     assert!(!super::occlusion_culling_requested(&discrete, Some("0")));
 }
 
-/// Translucent Batching is offered with indirect multi-draws that aren't OpenGL's, flat
-/// frames (Metal, Intel Gen11/Gen12 on Vulkan) included.
+/// GL needs native lists as well as indirect first-instance support.
 #[test]
-fn translucent_batching_is_offered_with_indirect_multi_draws_except_on_opengl() {
+fn translucent_batching_requires_native_lists_on_opengl() {
     let vulkan = adapter(wgpu::DeviceType::DiscreteGpu);
     let mut metal = adapter(wgpu::DeviceType::IntegratedGpu);
     metal.backend = wgpu::Backend::Metal;
     let mut gl = adapter(wgpu::DeviceType::DiscreteGpu);
     gl.backend = wgpu::Backend::Gl;
     let batchable = super::translucent_batchable;
-    assert!(batchable(&vulkan, true));
-    assert!(batchable(&metal, true));
-    assert!(!batchable(&vulkan, false));
-    assert!(!batchable(&gl, true));
+    assert!(batchable(&vulkan, true, false));
+    assert!(batchable(&metal, true, false));
+    assert!(!batchable(&vulkan, false, false));
+    assert!(!batchable(&gl, true, false));
+    assert!(!batchable(&gl, false, true));
+    assert!(batchable(&gl, true, true));
 }
 
 /// The two solid passes and the tiled culling gate are for Apple's GPUs only:
@@ -312,8 +313,8 @@ fn tiled_solid_passes_are_for_apple_gpus_on_metal_only() {
 }
 
 /// GPU culling is offered where the device draws counts the GPU wrote and runs compute
-/// shaders with storage buffers enough, where Translucent Batching is (indirect
-/// multi-draws that aren't OpenGL's) and vanilla frames are never drawn flat, and never
+/// shaders with storage buffers enough, outside OpenGL, where vanilla frames
+/// are never drawn flat, and never
 /// on Intel Gen11/Gen12's Vulkan driver, whose draws read instance-rate origins from the
 /// wrong first instance, even with flat draws off there, nor on DX12 with flat page
 /// groups, whose count draws leave the base vertex out of the pulled pipelines'
@@ -491,6 +492,20 @@ fn scaled_screenshots_follow_resolution_scale_and_quality_within_limits() {
     assert!(u64::from(super::padded_row(w)) * u64::from(h) <= max, "{f}");
     assert!(f > 3.7, "{f}");
 }
+#[test]
+fn a_windows_surface_retries_before_replacing_and_before_giving_up() {
+    use SurfaceRetry::{Failed, Idle, Original, Replacement};
+    let now = Instant::now();
+    let later = |seconds| now + Duration::from_secs(seconds);
+    let first = Idle.failed(now, true);
+    assert_eq!(first.failed(later(1), true), Original(now));
+    assert_eq!(first.failed(later(9), false), Idle);
+    let second = first.failed(later(2), true);
+    assert_eq!(second, Replacement(later(2)));
+    assert_eq!(second.failed(later(3), true), second);
+    assert_eq!(second.failed(later(4), true), Failed);
+}
+
 #[test]
 fn drawable_size_skips_minimized_and_oversized_windows() {
     use super::drawable_size;
@@ -869,7 +884,7 @@ fn a_chosen_api_without_a_gpu_tries_the_others_before_software() {
     use super::{GraphicsApi, device_search};
     use wgpu::Backends;
     let (v, d, g) = (Backends::VULKAN, Backends::DX12, Backends::GL);
-    let search = |api, os, arch| device_search(api, os, arch, false);
+    let search = |api, os, arch| device_search(api, os, arch, false, false);
     // #18291: DirectX 12, which the launcher picks after Vulkan or OpenGL crashed in the
     // driver, never goes back to either: its GPU, then WARP.
     assert_eq!(
@@ -896,11 +911,35 @@ fn a_chosen_api_without_a_gpu_tries_the_others_before_software() {
     let all = Backends::default();
     for (os, env) in [("windows", true), ("macos", false)] {
         assert_eq!(
-            device_search(GraphicsApi::Vulkan, os, "x86_64", env),
+            device_search(GraphicsApi::Vulkan, os, "x86_64", env, false),
             [(vec![all], false), (vec![all], true)]
         );
     }
 }
+#[test]
+fn exclusive_recovery_skips_failed_backends_in_the_machines_auto_order() {
+    use GraphicsApi::{Dx12, OpenGl, Vulkan};
+    assert_eq!(remaining_windows_apis("x86_64", &[Vulkan]), [Dx12, OpenGl]);
+    assert_eq!(remaining_windows_apis("aarch64", &[Dx12]), [Vulkan, OpenGl]);
+    assert_eq!(remaining_windows_apis("aarch64", &[OpenGl]), [Dx12, Vulkan]);
+    assert_eq!(remaining_windows_apis("x86_64", &[Vulkan, Dx12]), [OpenGl]);
+}
+
+#[test]
+fn exclusive_recovery_never_reopens_a_failed_backend_inside_another_search() {
+    use wgpu::Backends;
+    for (api, backend) in [
+        (GraphicsApi::Vulkan, Backends::VULKAN),
+        (GraphicsApi::Dx12, Backends::DX12),
+        (GraphicsApi::OpenGl, Backends::GL),
+    ] {
+        assert_eq!(
+            device_search(api, "windows", "x86_64", false, true),
+            [(vec![backend], false), (vec![backend], true)]
+        );
+    }
+}
+
 /// The second try at a backend shows the adapters wgpu hides for reporting
 /// no Vulkan conformance version (Mesa's hasvk, which drives Ivy Bridge and
 /// Haswell, reports 0.0.0.0 and works).

@@ -367,6 +367,8 @@ pub struct BlockEntityDraw {
     model_frame: Option<Mat4>,
     /// True inside a first-person hand draw (`render_hand`), where `textured_quad` is refused.
     hand: bool,
+    /// The pipeline slot `shade_hand` named for this hand's default geometry.
+    hand_shade: Option<u32>,
 }
 
 struct PreparedRecord {
@@ -577,7 +579,13 @@ impl BlockEntityDraw {
             unlit: false,
             model_frame: None,
             hand: false,
+            hand_shade: None,
         }
+    }
+
+    /// The pipeline slot `shade_hand` named for this hand's default geometry, if any.
+    pub(super) fn hand_shade(&self) -> Option<u32> {
+        self.hand_shade
     }
 
     /// Marks this draw as a first-person hand draw (`render_hand`).
@@ -875,12 +883,22 @@ impl BlockEntityDraw {
     /// (`native_draw_set_glint`): `ARMOR_GLINT` at their own texture coordinates, as
     /// `armorCutoutNoCullGlint` draws over a model on its atlas.
     pub(super) fn glint_from(&mut self, start: usize) {
-        if !self.glint {
-            return;
-        }
+        self.model_overlay_from(start, false);
+    }
+    /// Only the faces just submitted get this draw's overlay. Both effects share the low
+    /// 16 bits, so a glinting model needs the hurt variant of the armour glint.
+    pub(super) fn model_overlay_from(&mut self, start: usize, hurt: bool) {
+        let overlay = match (hurt, self.glint) {
+            (false, false) => return,
+            (true, false) => horizon_client::overlay::living(0.0, true),
+            (false, true) => horizon_client::mobs::render::ARMOR_GLINT,
+            (true, true) => horizon_client::overlay::HURT_ARMOR_GLINT,
+        };
         for v in self.vertices.iter_mut().skip(start) {
-            v.layer = (v.layer & !0xFFFF) | horizon_client::mobs::render::ARMOR_GLINT;
-            v.glint_uv = v.uv;
+            v.layer = (v.layer & !0xFFFF) | overlay;
+            if self.glint {
+                v.glint_uv = v.uv;
+            }
         }
     }
     /// The vertices from `start` on are lit as text is when shading is off
@@ -1281,6 +1299,7 @@ impl Game<'_> {
             unlit: false,
             model_frame: None,
             hand: false,
+            hand_shade: None,
         };
         let now = self.world.game_time;
         let mut kept = self.kept_block_entities.borrow_mut();
@@ -1529,6 +1548,18 @@ impl Game<'_> {
     /// no shading by the way it faces, until `native_draw_set_shade(true)`: quads, boxes, blocks,
     /// models and model parts. Text and fluid boxes are never shaded by direction, terrain models
     /// have their own option and items their own lighting.
+    pub(super) fn native_draw_shade_hand(
+        &self,
+        draw: &mut BlockEntityDraw,
+        pipeline: mod_api::RenderPipelineRef,
+    ) -> Result<(), mod_api::RenderPipelineError> {
+        if !draw.hand {
+            return Err(mod_api::RenderPipelineError::Invalid);
+        }
+        draw.hand_shade = Some(self.hand_pipeline_slot(pipeline)?);
+        Ok(())
+    }
+
     pub(super) fn native_draw_set_shade(&self, draw: &mut BlockEntityDraw, shade: bool) {
         draw.shade = shade;
     }
@@ -1862,7 +1893,8 @@ impl Game<'_> {
         let mut faces = Vec::new();
         for (_, model) in models {
             for face in &model.faces {
-                let mut quad = face.quad.clone();
+                let mut copy = face.clone();
+                let quad = &mut copy.quad;
                 if quad.tint_index >= 0
                     && let Some(rgb) = self.default_block_tint(state, quad.tint_index)
                 {
@@ -1873,13 +1905,7 @@ impl Game<'_> {
                     let a = (base >> 24) & 0xff;
                     quad.color = Some(((a << 24) | (r << 16) | (g << 8) | b) as i32);
                 }
-                faces.push(horizon_client::models::catalog::BakedFace::new(
-                    quad,
-                    face.layer,
-                    face.opaque,
-                    face.translucent,
-                    face.fusion,
-                ));
+                faces.push(copy);
             }
         }
         let translucent = faces.iter().any(|face| {
@@ -1989,13 +2015,14 @@ impl Game<'_> {
         part: &ModelPart,
         sprite: &str,
         tint: u32,
+        hurt: bool,
     ) -> bool {
         let Some(rect) = self.gui.atlas.sprites.get(sprite).copied() else {
             return false;
         };
         let start = draw.vertices.len();
         draw_model_part(draw, part, rect, tint);
-        draw.glint_from(start);
+        draw.model_overlay_from(start, hurt);
         draw.unlit_from(start);
         true
     }
@@ -2204,6 +2231,7 @@ mod tests {
             unlit: false,
             model_frame: None,
             hand: false,
+            hand_shade: None,
         }
     }
 
@@ -3762,7 +3790,8 @@ mod tests {
                 .bake_layer("golem_mod:golem#main")
                 .expect("the mod's layer bakes");
             let mut d = draw();
-            assert!(game.native_draw_model_part(&mut d, &part, "entity/zombie/zombie", 0xFF_FFFF));
+            let mut ctx = GameBlockEntityDrawContext::new(game, &mut d);
+            assert!(ctx.model_part(&part, "entity/zombie/zombie", 0xFF_FFFF));
             d.into_vertices().iter().map(|v| v.pos).collect::<Vec<_>>()
         };
         let face = [

@@ -45,6 +45,7 @@ use super::{
 use crate::{
     heightmap::{HeightmapState, HeightmapType},
     registry::{BlockRegistry, BlockStateId},
+    retrogen::BelowZeroRetrogen,
 };
 use horizon_core::chunk_alias::LevelAlias;
 use horizon_core::{
@@ -204,7 +205,7 @@ impl TerrainBlockStates for GenBlockStates {
 
 /// The seed-independent resources, at the path the internals list names.
 pub mod data;
-pub use data::GeneratorData;
+pub use data::{GeneratorData, TectonicWorldgenSettings};
 #[cfg(test)]
 use data::{RING_CACHE_LIMIT, build_tags};
 mod noise_settings;
@@ -317,6 +318,26 @@ impl ProtoChunk {
                 + self.structure_starts.capacity() * std::mem::size_of::<usize>()
                 + self.entities.capacity() * std::mem::size_of::<horizon_core::nbt::Compound>(),
         ]
+    }
+    /// A copy of a chunk fresh from [`GeneratorWorker::generate_proto`] for another decoration
+    /// region of its level, without its structure starts: a start remembers what placing it did,
+    /// so each region takes its own ([`GeneratorWorker::renew_structure_starts`]).
+    pub fn copy_without_starts(&self) -> Self {
+        Self {
+            terrain: self.terrain.copy(),
+            biomes: self.biomes.clone(),
+            baked_biomes: self.baked_biomes.clone(),
+            biomes_replaced: self.biomes_replaced,
+            data: self.data.clone(),
+            decorated: self.decorated,
+            block_entities: self.block_entities.clone(),
+            structure_starts: Vec::new(),
+            own_starts: Starts::default(),
+            across_references: Vec::new(),
+            entities: self.entities.clone(),
+            saved_root: self.saved_root.clone(),
+            full: self.full,
+        }
     }
     pub fn position(&self) -> ChunkPos {
         self.terrain.position()
@@ -865,6 +886,43 @@ impl SurfaceBiomeRegion {
     }
 }
 
+/// What [`GeneratorWorker::upgrade_proto`] keeps of the old chunk while it generates.
+pub(super) struct Upgrade {
+    retrogen: BelowZeroRetrogen,
+    saved_biomes: Vec<[Option<BiomeId>; 64]>,
+}
+/// `ProtoChunk.fillNoiseBiomesFromNoise` of an upgrading chunk: only y -64..-1 is sampled,
+/// where a biome that is not one of the new cave biomes gives way to the old one at y 0.
+fn upgrading_biomes(
+    saved: &[[Option<BiomeId>; 64]],
+    generated: &BiomeChunk<BiomeId>,
+    level_min_y: i32,
+    names: &[Arc<str>],
+) -> Result<BiomeChunk<BiomeId>, String> {
+    let mut out = generated.clone();
+    for (index, saved) in saved.iter().enumerate() {
+        let Some(mut values) = out.section(index).copied() else {
+            break;
+        };
+        for (value, saved) in values.iter_mut().zip(saved) {
+            *value = saved.unwrap_or(*value);
+        }
+        out.set_section(index, values);
+    }
+    let min_y = level_min_y.max(-64);
+    if min_y < 0 {
+        out.fill_with_retrogen(
+            min_y,
+            -1,
+            true,
+            |quart| Ok::<_, String>(*generated.noise_biome(quart)),
+            |id| names.get(id.0 as usize).map(AsRef::as_ref),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    }
+    Ok(out)
+}
+
 /// `NoiseGeneratorSettings`' `default_block` and `default_fluid`: a block state
 /// in 26.3's form, the id alone or `{"id", "properties"}`.
 fn state(
@@ -1270,6 +1328,16 @@ where
         fill_result.map_err(stage("biomes"))?;
         self.apply_mod_biomes(pos, &mut chunk)
             .map_err(stage("biomes"))?;
+        // `upscaleBiomes` and the surface of the chunks beside an old one read what its upgrade
+        // makes of its biomes, not what would generate there.
+        if let Some(saved) = self
+            .old_world
+            .get()
+            .and_then(|world| world.upgrading_biomes(pos.x, pos.z))
+        {
+            chunk = upgrading_biomes(&saved, &chunk, min, &self.data.biome_names)
+                .map_err(stage("biomes"))?;
+        }
         let chunk = Arc::new(chunk);
         self.biome_cache.insert((pos.x, pos.z), chunk.clone());
         Ok(Some(chunk))
@@ -1340,6 +1408,27 @@ where
         worker.terrain_context = context;
         result
     }
+    /// The block biomes of an upgrading center chunk from the noise biomes the 3x3 holds. Its
+    /// old neighbours have their saved ones, which the generator did not know when it baked them.
+    fn bake_beside_neighbours(&self, region: &mut [ProtoChunk; 9]) -> Result<(), GeneratorError> {
+        let pos = region[4].position();
+        let around = region.each_ref().map(|chunk| chunk.biomes.clone());
+        let biomes = SurfaceBiomeRegion::new(pos, around, self.zoom).map_err(stage("biomes"))?;
+        let baked = bake_biome_columns(
+            pos,
+            self.settings.level_min_y,
+            self.settings.level_height,
+            obfuscate_seed(self.seed),
+            |[x, z], bottom, count, out| match biomes.chunk(ChunkPos::new(x >> 2, z >> 2)) {
+                Some(chunk) => chunk.extend_column([x, z], bottom, count, out),
+                None => out.extend((0..count).map(|_| BiomeId(0))),
+            },
+        )
+        .map_err(stage("biomes"))?;
+        region[4].baked_biomes = Arc::new(baked);
+        region[4].biomes_replaced = false;
+        Ok(())
+    }
     /// With the native End source there are no badlands/iceberg extensions.
     /// Disabled aquifers with air as their default fluid can only add lava or
     /// air to the default solid, so this constant rule would rewrite each solid
@@ -1390,8 +1479,15 @@ where
     ) -> Result<ProtoChunk, GeneratorError> {
         // Taken before anything can panic: the worker outlives a failed job.
         let unfilled = std::mem::take(&mut worker.unfilled);
+        let upgrade = worker.upgrade.take();
         let data = &self.data;
-        let (min, height) = (self.settings.noise_min_y, self.settings.noise_height);
+        let (mut min, mut height) = (self.settings.noise_min_y, self.settings.noise_height);
+        if upgrade.is_some() {
+            // `NoiseSettings.clampToHeightAccessor`.
+            let top = min.saturating_add(height).min(0);
+            min = min.max(-64);
+            height = (top - min).max(0);
+        }
         let mut clock = std::time::Instant::now();
         // The biome ids present, as a bitset: ascending like a sorted set. The
         // registry's ordinary ids fit in the stack array; retain a spill only
@@ -1408,10 +1504,23 @@ where
         }
         let mut neighbors_opt: [Option<Arc<BiomeChunk<BiomeId>>>; 9] = Default::default();
         for (i, slot) in ready.iter_mut().enumerate() {
-            let chunk = match slot.take() {
+            let mut chunk = match slot.take() {
                 Some(chunk) => chunk,
                 None => self.biome_chunk(worker, around(i as i32))?,
             };
+            if i == 4
+                && let Some(upgrade) = &upgrade
+            {
+                chunk = Arc::new(
+                    upgrading_biomes(
+                        &upgrade.saved_biomes,
+                        &chunk,
+                        self.settings.level_min_y,
+                        &data.biome_names,
+                    )
+                    .map_err(stage("biomes"))?,
+                );
+            }
             let mut last = None;
             for &id in chunk.distinct_sections().iter().flatten() {
                 if last == Some(id) {
@@ -1462,6 +1571,8 @@ where
             data.states.clone(),
         )
         .map_err(stage("noise"))?;
+        let upgrading = upgrade.is_some();
+        chunk.set_below_zero_retrogen(upgrade.map(|upgrade| upgrade.retrogen));
         chunk.update_retro_gen_status(PreLightChunkStage::Biomes.status());
         chunk.set_generation_stage(PreLightChunkStage::Biomes);
         let (references, own_starts, across) = match &self.structures {
@@ -1566,7 +1677,8 @@ where
             .as_ref()
             .and_then(|s| s.beardifier(&references, &across, pos));
         // World fields belong to this chunk, and a mod's density function may answer anything.
-        let shares_surfaces = beard.is_none()
+        let shares_surfaces = !upgrading
+            && beard.is_none()
             && blender.is_empty()
             && super::mod_density_functions::mod_density_function_types().is_empty();
         if beard.is_some() || !blender.is_empty() {
@@ -1633,6 +1745,12 @@ where
         context.set_lattice(lattice);
         let mut block_entities = Vec::new();
         let generation = self.generation();
+        // Carvers reach the top of an upgrade's height, which bounds them.
+        let carving = if upgrading {
+            WorldGenerationContext::new(min, height, self.settings.sea_level)
+        } else {
+            generation
+        };
         // The surface rule, compiled by this worker's first chunk.
         let mut shared = worker
             .surface_rule
@@ -1653,7 +1771,7 @@ where
             // fill, surface and carving. A mod's own terrain (and the End
             // identity shortcut) keeps the separate stages below.
             worker.timings.noise += lap(&mut clock);
-            let mask = carving_mask(pos, generation, false, |origin| {
+            let mask = carving_mask(pos, carving, upgrading, |origin| {
                 self.carver_paths(worker, origin)
             })
             .map_err(stage("carvers"))?;
@@ -1756,7 +1874,7 @@ where
             }
             worker.timings.surface += lap(&mut clock);
             let carves = stages.is_none_or(|stages| stages.carvers);
-            let mask = carving_mask(pos, generation, false, |origin| {
+            let mask = carving_mask(pos, carving, upgrading, |origin| {
                 if !carves {
                     return Ok(None);
                 }
@@ -2118,6 +2236,17 @@ where
             .get()
             .is_some_and(|world| world.is_old_chunk(chunk.x, chunk.z))
     }
+    fn prefetch_old_chunks(&self, chunks: &mut [ChunkPos]) {
+        if let Some(world) = self.pipeline.old_world.get() {
+            world.prefetch_old_chunks(chunks);
+        }
+    }
+    fn may_have_saved_start(&self, chunk: ChunkPos, names: &[String]) -> bool {
+        self.pipeline
+            .old_world
+            .get()
+            .is_none_or(|world| world.may_have_saved_start(chunk.x, chunk.z, names))
+    }
     fn saved_starts(&self, chunk: ChunkPos) -> Vec<super::blending::SavedStart> {
         self.pipeline
             .old_world
@@ -2130,6 +2259,9 @@ where
     }
     fn sea_level(&self) -> i32 {
         self.pipeline.settings.sea_level
+    }
+    fn monument_offset(&self) -> Option<i32> {
+        self.pipeline.data.tectonic_settings().monument_offset
     }
     fn generator_min_y(&self) -> i32 {
         if self.pipeline.flat.is_some() {
@@ -2540,6 +2672,8 @@ pub struct StageTimings {
 pub(super) struct WorkerState {
     /// Set for [`GeneratorWorker::resume_proto`].
     unfilled: bool,
+    /// Set for [`GeneratorWorker::upgrade_proto`].
+    upgrade: Option<Upgrade>,
     pub(super) temperatures: Vec<BiomeTemperature>,
     terrain_context: SamplerContext,
     biome_context: SamplerContext,
@@ -2608,6 +2742,8 @@ trait SeededPipeline: Send + Sync {
         worker: &mut WorkerState,
         region: &mut [ProtoChunk; 9],
     ) -> Result<DecorateStats, GeneratorError>;
+    /// Whether a mod's code makes some of the terrain.
+    fn has_mod_terrain(&self) -> bool;
     fn data(&self) -> &Arc<GeneratorData>;
     /// What the shared caches hold, for `horizon-ctl memory`.
     fn cache_census(&self) -> CacheCensus {
@@ -2692,6 +2828,12 @@ trait SeededPipeline: Send + Sync {
         set: &str,
         keep_searching: &dyn Fn() -> bool,
     ) -> Option<Vec<ChunkPos>>;
+    fn nearest_ring_position(
+        &self,
+        worker: &mut WorkerState,
+        set: &str,
+        at: [i32; 2],
+    ) -> Option<ChunkPos>;
     /// The structures whose random-spread set may start in `chunk`, each with whether a
     /// search's start check lets it start there.
     #[cfg(test)]
@@ -2752,19 +2894,40 @@ where
     ) -> Result<DecorateStats, GeneratorError> {
         // A chunk a declining generator owns that asks for no features places no biome features:
         // its structure pieces alone, or nothing.
-        let owned_without_features = self.mod_terrain.as_ref().and_then(|terrain| {
-            terrain
-                .owned_without_features(region[4].position())
-                .then_some(terrain.stages_at(region[4].position()).structures)
-        });
-        let decoration = match owned_without_features {
-            Some(true) => &self.decoration_pieces,
-            Some(false) => &None,
+        let center = region[4].position();
+        let stages = self
+            .mod_terrain
+            .as_ref()
+            .and_then(|terrain| terrain.decoration_stages(&worker.alias, center));
+        let decoration = match stages.filter(|s| !s.features) {
+            Some(s) if s.structures => &self.decoration_pieces,
+            Some(_) => &None,
             None => &self.decoration,
         };
+        if region[4].terrain.is_upgrading() {
+            self.bake_beside_neighbours(region)?;
+        }
         match decoration {
             Some(decoration) => {
-                let mut random = self.region_random_at(region[4].position());
+                // The center's stages already selected the pass. A neighbouring chunk may
+                // keep different stages, even if the generator declined the center.
+                let mut clip = super::generator_decoration::DecorationClip::default();
+                if let Some(terrain) = &self.mod_terrain {
+                    for (slot, chunk) in region.iter().enumerate() {
+                        if slot != 4
+                            && let Some(stages) =
+                                terrain.decoration_stages(&worker.alias, chunk.position())
+                        {
+                            clip.restrict(slot, stages);
+                        }
+                    }
+                }
+                // An aliased edge can supply extra references for a structures-only pass.
+                let structures = self
+                    .structures
+                    .as_ref()
+                    .filter(|_| stages.is_none_or(|s| s.structures));
+                let mut random = self.region_random_at(center);
                 decoration.decorate(
                     &self.data,
                     self.seed,
@@ -2773,8 +2936,9 @@ where
                     self.generation(),
                     worker,
                     region,
+                    clip,
                     &mut random,
-                    self.structures.as_ref(),
+                    structures,
                 )
             }
             // A mod's level that asks for neither structures nor features has nothing to place.
@@ -2790,6 +2954,9 @@ where
             }
             None => Err(resource("decoration resources were not loaded")),
         }
+    }
+    fn has_mod_terrain(&self) -> bool {
+        self.mod_terrain.is_some()
     }
     fn data(&self) -> &Arc<GeneratorData> {
         &self.data
@@ -3035,6 +3202,22 @@ where
             },
             set,
             keep_searching,
+        )
+    }
+    fn nearest_ring_position(
+        &self,
+        worker: &mut WorkerState,
+        set: &str,
+        at: [i32; 2],
+    ) -> Option<ChunkPos> {
+        self.structures.as_ref()?.nearest_ring_position(
+            &mut StructureQueries {
+                pipeline: self,
+                worker,
+                valid: BTreeSet::new(),
+            },
+            set,
+            at,
         )
     }
     fn region_random(&self, center: ChunkPos) -> Box<dyn super::structure::legacy::PieceRandom> {
@@ -3917,12 +4100,7 @@ impl OverworldGenerator {
         } else if let Some(stem) = saved_stem {
             stem.clone()
         } else {
-            let preset_json: Value = serde_json::from_str(
-                data.world_presets
-                    .get(preset)
-                    .ok_or_else(|| GeneratorError::Missing("world preset", preset.to_owned()))?,
-            )?;
-            preset_json["dimensions"][dimension].clone()
+            data.preset_stem(preset, dimension)?
         };
         checked_height(&data.dimension_types, &stem["type"])?;
         match stem["generator"]["type"].as_str() {
@@ -4158,10 +4336,16 @@ impl OverworldGenerator {
             pipeline: self.pipeline.clone(),
             state: WorkerState {
                 unfilled: false,
+                upgrade: None,
                 temperatures: data
                     .temperatures
                     .iter()
-                    .map(|s| BiomeTemperature::for_generation(*s))
+                    .map(|s| {
+                        BiomeTemperature::for_generation_with_snow_start_offset(
+                            *s,
+                            data.tectonic_settings().snow_start_offset,
+                        )
+                    })
                     .collect(),
                 terrain_context: SamplerContext::cached(),
                 biome_context: SamplerContext::cached(),
@@ -4214,6 +4398,22 @@ impl GeneratorWorker {
     /// structure starts and references, with the terrain left air.
     pub fn resume_proto(&mut self, pos: ChunkPos) -> Result<ProtoChunk, GeneratorError> {
         self.state.unfilled = true;
+        self.generate_proto(pos)
+    }
+    /// [`Self::generate_proto`] for a chunk saved before the world reached below y 0: terrain
+    /// and carvers only there (`RetroGen.UPGRADE_HEIGHT_ACCESSOR`), and above it the saved noise
+    /// biomes (`RetroGen.getBiomeResolver`; `None` where the record has none this level knows).
+    /// The caller lays the saved blocks over it, then changes the old bedrock.
+    pub fn upgrade_proto(
+        &mut self,
+        pos: ChunkPos,
+        retrogen: BelowZeroRetrogen,
+        saved_biomes: Vec<[Option<BiomeId>; 64]>,
+    ) -> Result<ProtoChunk, GeneratorError> {
+        self.state.upgrade = Some(Upgrade {
+            retrogen,
+            saved_biomes,
+        });
         self.generate_proto(pos)
     }
     /// Noise/aquifer surface and its material rule, without chunks, structures or features.
@@ -4294,6 +4494,13 @@ impl GeneratorWorker {
         self.ring_positions_while(set, &|| true)
     }
 
+    /// The one of [`Self::ring_positions`] nearest to block `at` (x, z), the first of them when
+    /// several are as near. Searches only those that can be it, while the rest are not known.
+    pub fn nearest_ring_position(&mut self, set: &str, at: [i32; 2]) -> Option<ChunkPos> {
+        self.pipeline
+            .nearest_ring_position(&mut self.state, set, at)
+    }
+
     /// Like ring_positions, but an idle worker may stop between searches
     /// when the world closes. No partial table is returned.
     pub fn ring_positions_while(
@@ -4364,6 +4571,16 @@ impl GeneratorWorker {
     pub fn set_alias(&mut self, alias: LevelAlias) {
         self.state.alias = alias;
     }
+    /// Whether a chunk's terrain is the same however often it is generated, so that a copy
+    /// ([`ProtoChunk::copy_without_starts`]) can stand for generating it again: not vouched for
+    /// when a mod's code makes some of it.
+    pub fn repeats_terrain(&self) -> bool {
+        !self.pipeline.has_mod_terrain()
+    }
+    /// Gives `chunk` the structure starts reaching it, as [`Self::generate_proto`] would now.
+    pub fn renew_structure_starts(&mut self, chunk: &mut ProtoChunk) {
+        chunk.structure_starts = self.structure_references(chunk.position());
+    }
     /// The structure starts whose pieces reach chunk `pos`, as its proto chunk keeps them (of
     /// stored chunks only, with an alias): a chunk beside an aliased edge asks at its aliases for
     /// the starts across it.
@@ -4415,6 +4632,7 @@ mod sibling_tests;
 mod tests {
     use super::super::biome_chunk::BiomeRegion;
     use super::super::biome_chunks::CACHE_LIMIT;
+    use super::super::live::LiveFeatures;
     use super::*;
     use std::collections::HashMap;
     #[test]
@@ -5824,6 +6042,51 @@ mod tests {
         assert!(has_stronghold(&mut worker));
     }
 
+    /// An eye of ender and `/locate` find the same stronghold before the rings are known as after,
+    /// from many places in several worlds, and don't make the whole table for it.
+    #[test]
+    #[ignore = "daily"]
+    fn the_nearest_stronghold_is_the_same_before_the_rings_are_known() {
+        const SET: &str = "minecraft:strongholds";
+        let names = ["minecraft:stronghold".to_owned()];
+        for seed in [1234, 0, -77, 8675309, 4321, i64::MAX] {
+            let data = prepared_data();
+            let generator = OverworldGenerator::new(data.clone(), seed).expect("generator");
+            let mut full = generator.worker();
+            let rings = full.ring_positions(SET).expect("ring positions");
+            for at in [
+                [0, 0],
+                [-1500, 900],
+                [2600, 2600],
+                [9000, -40],
+                [-20_000, 11_000],
+            ] {
+                data.ring_cache.lock().unwrap().clear();
+                let generator = OverworldGenerator::new(data.clone(), seed).expect("generator");
+                let mut fresh = generator.worker();
+                let eye = fresh.nearest_ring_position(SET, at);
+                let first = (rings.iter()).min_by_key(|c| {
+                    super::super::structure::stronghold::ring_distance(**c, at[0], at[1])
+                });
+                assert_eq!(eye.as_ref(), first, "seed {seed} from {at:?}");
+                assert_eq!(full.nearest_ring_position(SET, at), eye);
+                let from = [at[0], 64, at[1]];
+                let found = fresh.locate(&names, from, 100);
+                assert!(found.is_some());
+                assert_eq!(
+                    found,
+                    full.locate(&names, from, 100),
+                    "seed {seed} from {at:?}"
+                );
+                let shared = data.ring_cache.lock().unwrap();
+                assert!(
+                    shared.iter().all(|r| r.1.get().is_none()),
+                    "the whole table was made"
+                );
+            }
+        }
+    }
+
     /// Seed 8675309's giant ruined portal starts in chunk (-26, 23) and lies
     /// wholly in (-26, 24): its own chunk still holds the start, as vanilla's
     /// getAllStarts does, though no piece reaches it.
@@ -6838,6 +7101,36 @@ mod tests {
         _dir: TempDirGuard,
     }
 
+    impl SyntheticReuseFixture {
+        fn overworld(&self) -> Result<OverworldGenerator, GeneratorError> {
+            OverworldGenerator::for_world(
+                Arc::clone(&self.data),
+                12345,
+                "minecraft:normal",
+                "minecraft:overworld",
+                false,
+            )
+        }
+
+        pub(super) fn set_features(
+            &mut self,
+            name: &str,
+            steps: Value,
+        ) -> (BiomeId, &mut data::FeatureResources) {
+            let id = self.data.biome_id(name).unwrap();
+            let data = Arc::get_mut(&mut self.data).unwrap();
+            let json = &mut data.biome_json[id.0 as usize];
+            let mut biome: Value = serde_json::from_str(json).unwrap();
+            biome["features"] = steps;
+            *json = biome.to_string();
+            (id, data.feature_resources.as_mut().unwrap())
+        }
+
+        fn live_features(&self) -> LiveFeatures {
+            LiveFeatures::new(&self.data).unwrap().unwrap()
+        }
+    }
+
     pub(super) fn build_synthetic_reuse_data() -> SyntheticReuseFixture {
         use horizon_core::geometry::{Axis, VoxelShape};
         use horizon_core::nbt::{JavaString, Limits, NamedTag, Tag, write_named};
@@ -7835,14 +8128,7 @@ mod tests {
     #[test]
     fn worker_reuse_matches_fresh_workers_for_proto_and_decorated_chunks() {
         let fixture = build_synthetic_reuse_data();
-        let generator = OverworldGenerator::for_world(
-            Arc::clone(&fixture.data),
-            12345,
-            "minecraft:normal",
-            "minecraft:overworld",
-            false,
-        )
-        .unwrap();
+        let generator = fixture.overworld().unwrap();
 
         // 3 disjoint 3×3 neighborhoods (27 proto chunks, 3 decorated regions)
         // covering all 4 biomes: uniform plains (1, 1), uniform snowy_taiga
@@ -7948,13 +8234,7 @@ mod tests {
         // How many of the snowy taiga's dry far columns have snow, and how many there are.
         let snow = |steps: serde_json::Value| {
             let mut fixture = build_synthetic_reuse_data();
-            let taiga = fixture.data.biome_id("minecraft:snowy_taiga").unwrap();
-            let data = Arc::get_mut(&mut fixture.data).unwrap();
-            let json = &mut data.biome_json[taiga.0 as usize];
-            let mut biome: serde_json::Value = serde_json::from_str(json).unwrap();
-            biome["features"] = steps;
-            *json = biome.to_string();
-            let resources = data.feature_resources.as_mut().unwrap();
+            let (taiga, resources) = fixture.set_features("minecraft:snowy_taiga", steps);
             resources.placed.insert(
                 "pack:frost".into(),
                 r#"{"feature": {"type": "freeze_top_layer"}, "placement": []}"#.into(),
@@ -7962,14 +8242,7 @@ mod tests {
             resources
                 .feature_tags
                 .insert("pack:cold".into(), r#"{"values": ["pack:frost"]}"#.into());
-            let generator = OverworldGenerator::for_world(
-                Arc::clone(&fixture.data),
-                12345,
-                "minecraft:normal",
-                "minecraft:overworld",
-                false,
-            )
-            .unwrap();
+            let generator = fixture.overworld().unwrap();
             let mut worker = generator.worker();
             let mut samples: Vec<_> = worker
                 .lod_grid(0, 0, 16, 32, true)
@@ -7989,17 +8262,188 @@ mod tests {
         assert_eq!(snow(serde_json::json!([["minecraft:ore_coal"]])), (0, dry));
     }
 
+    /// A pack's `tags/worldgen/feature` file tags configured features. A placed feature of the same
+    /// id is not in the tag, and a biome step can't name it.
+    #[test]
+    fn a_packs_feature_tag_is_not_a_placed_feature_tag() {
+        let mut fixture = build_synthetic_reuse_data();
+        let (plains, resources) =
+            fixture.set_features("minecraft:plains", serde_json::json!(["#pack:frosts"]));
+        resources.features.insert(
+            "pack:frost".into(),
+            r#"{"type":"minecraft:freeze_top_layer"}"#.into(),
+        );
+        resources.placed.insert(
+            "pack:frost".into(),
+            r#"{"feature":"pack:frost","placement":[]}"#.into(),
+        );
+        for tag in ["pack:frosts", "minecraft:can_spawn_from_bone_meal"] {
+            resources.feature_tag_layers.push((
+                tag.into(),
+                "file/pack".into(),
+                r#"{"values":["pack:frost"]}"#.into(),
+            ));
+        }
+
+        let live = fixture.live_features();
+        let (feature, placed) = (
+            "minecraft:worldgen/feature",
+            "minecraft:worldgen/placed_feature",
+        );
+        for (registry, tagged) in [(feature, true), (placed, false)] {
+            assert_eq!(live.registry_contains(registry, "pack:frost"), Some(true));
+            for tag in ["pack:frosts", "minecraft:can_spawn_from_bone_meal"] {
+                assert_eq!(
+                    live.registry_tag_contains(registry, "pack:frost", tag),
+                    Some(tagged),
+                    "{registry} {tag}"
+                );
+            }
+        }
+        assert_eq!(
+            live.registry_tag_members(feature, "pack:frosts"),
+            Some(&["pack:frost".to_owned()][..])
+        );
+        assert_eq!(live.registry_tag_members(placed, "pack:frosts"), None);
+        assert!(live.bone_meal_features(plains).is_empty());
+        drop(live);
+
+        assert!(!fixture.data.freezes_top(plains));
+        let error = fixture
+            .overworld()
+            .err()
+            .expect("the biome step names no placed feature tag");
+        assert!(
+            error
+                .to_string()
+                .contains("unknown feature tag #pack:frosts"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pack_feature_tags_merge_into_bone_meal_and_configured_tags() {
+        let mut fixture = build_synthetic_reuse_data();
+        let (plains, resources) = fixture.set_features(
+            "minecraft:plains",
+            serde_json::json!([["pack:base_flower", "pack:extra_flower"]]),
+        );
+        let flower = r#"{"type":"minecraft:no_op"}"#;
+        resources
+            .features
+            .insert("pack:base_flower".into(), flower.into());
+        resources
+            .features
+            .insert("pack:extra_flower".into(), flower.into());
+        resources.placed.insert(
+            "pack:base_flower".into(),
+            r#"{"feature":"pack:base_flower","placement":[]}"#.into(),
+        );
+        resources.placed.insert(
+            "pack:extra_flower".into(),
+            r#"{"feature":"pack:extra_flower","placement":[]}"#.into(),
+        );
+        resources.feature_tags.insert(
+            "minecraft:can_spawn_from_bone_meal".into(),
+            r#"{"values":["pack:base_flower"]}"#.into(),
+        );
+        resources.feature_tag_layers.push((
+            "minecraft:can_spawn_from_bone_meal".into(),
+            "file/meadow".into(),
+            r#"{"replace":false,"values":["pack:extra_flower"]}"#.into(),
+        ));
+
+        let live = fixture.live_features();
+        assert_eq!(
+            live.bone_meal_features(plains),
+            &["pack:base_flower", "pack:extra_flower"]
+        );
+        assert_eq!(
+            live.registry_tag_contains(
+                "minecraft:worldgen/feature",
+                "pack:extra_flower",
+                "minecraft:can_spawn_from_bone_meal",
+            ),
+            Some(true)
+        );
+        drop(live);
+
+        // A higher pack with replace:true drops earlier entries.
+        let data = Arc::get_mut(&mut fixture.data).unwrap();
+        data.feature_resources
+            .as_mut()
+            .unwrap()
+            .feature_tag_layers
+            .push((
+                "minecraft:can_spawn_from_bone_meal".into(),
+                "file/override".into(),
+                r#"{"replace":true,"values":["pack:extra_flower"]}"#.into(),
+            ));
+        let replaced = fixture.live_features();
+        assert_eq!(replaced.bone_meal_features(plains), &["pack:extra_flower"]);
+        drop(replaced);
+
+        // A higher pack that filters the tag file hides the game's flowers, so only the flower of
+        // its own file, which does not replace, remains.
+        let tag = "minecraft:can_spawn_from_bone_meal";
+        let filter = crate::pack_filter::PackFilter::from_meta(
+            "file/filter",
+            &serde_json::json!({"filter": {"block": [{
+                "namespace": "^minecraft$",
+                "path": "^tags/worldgen/feature/can_spawn_from_bone_meal\\.json$"
+            }]}}),
+        )
+        .unwrap();
+        let data = Arc::get_mut(&mut fixture.data).unwrap();
+        let resources = data.feature_resources.as_mut().unwrap();
+        let (prepared, layers) = (
+            resources.feature_tags.clone(),
+            resources.feature_tag_layers.clone(),
+        );
+        let mut packs = super::super::overrides::WorldgenOverrides::default();
+        packs.hide_mod_terrain(&filter, "feature_tags", prepared.keys());
+        packs.add_tag(
+            "feature_tags",
+            tag,
+            "file/filter",
+            r#"{"values":["pack:extra_flower"]}"#.into(),
+        );
+        resources.feature_tags = packs.apply("feature_tags", prepared.clone());
+        resources.feature_tag_layers = packs
+            .tags("feature_tags")
+            .map(|(id, pack, json)| (id.to_owned(), pack.to_owned(), json.to_owned()))
+            .collect();
+        let filtered = fixture.live_features();
+        assert_eq!(filtered.bone_meal_features(plains), &["pack:extra_flower"]);
+        drop(filtered);
+        let data = Arc::get_mut(&mut fixture.data).unwrap();
+        let resources = data.feature_resources.as_mut().unwrap();
+        (resources.feature_tags, resources.feature_tag_layers) = (prepared, layers);
+
+        // A file the codec rejects changes no entries, but its tag exists, empty, for the tags
+        // that name it.
+        let layers = &mut resources.feature_tag_layers;
+        for (tag, json) in [
+            ("demo:bad", r#"{"values":[false]}"#),
+            (
+                "minecraft:can_spawn_from_bone_meal",
+                r##"{"values":["#demo:bad"]}"##,
+            ),
+            (
+                "minecraft:can_spawn_from_bone_meal",
+                r#"{"replace":true,"values":[false]}"#,
+            ),
+        ] {
+            layers.push((tag.into(), "file/rejected".into(), json.into()));
+        }
+        let rejected = fixture.live_features();
+        assert_eq!(rejected.bone_meal_features(plains), &["pack:extra_flower"]);
+    }
+
     #[test]
     fn decoration_error_preserves_caller_chunks_and_standin_pool() {
         let fixture = build_synthetic_reuse_data();
-        let generator = OverworldGenerator::for_world(
-            Arc::clone(&fixture.data),
-            12345,
-            "minecraft:normal",
-            "minecraft:overworld",
-            false,
-        )
-        .unwrap();
+        let generator = fixture.overworld().unwrap();
 
         // Populate the worker's recycled stand-in pool with 9 stand-ins from (1, 1).
         let mut worker = generator.worker();

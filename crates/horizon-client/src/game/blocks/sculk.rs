@@ -134,8 +134,6 @@ pub(super) struct SculkState {
     steps: FxHashMap<Who, Steps>,
     /// The same for each minecart and boat, by entity id.
     vehicle_steps: FxHashMap<u32, Steps>,
-    /// Items that have fallen since last touching the ground or water.
-    falling_items: HashSet<u32>,
     /// The vehicle each rider had last tick and where it stood.
     mounts: FxHashMap<Who, (u32, [f64; 3])>,
     /// How many health-taking hits were already posted for each mob.
@@ -917,16 +915,22 @@ impl Game<'_> {
         id: u32,
         state: Option<BlockStateId>,
     ) -> Context {
-        let dampens = self
-            .dropped
-            .iter()
-            .find(|item| item.id == id)
-            .is_some_and(|item| {
-                world_items!(self)
-                    .item_tags
-                    .get("minecraft:dampens_vibrations")
-                    .is_some_and(|tag| tag.contains(item.stack.item.as_ref()))
-            });
+        let item = self.dropped.iter().find(|item| item.id == id);
+        self.non_living_event_context(id, state, item)
+    }
+
+    fn non_living_event_context(
+        &self,
+        id: u32,
+        state: Option<BlockStateId>,
+        item: Option<&horizon_client::entities::ItemEntity>,
+    ) -> Context {
+        let dampens = item.is_some_and(|item| {
+            world_items!(self)
+                .item_tags
+                .get("minecraft:dampens_vibrations")
+                .is_some_and(|tag| tag.contains(item.stack.item.as_ref()))
+        });
         Context {
             source: Some(EventSource::Entity(id)),
             affected_state: state,
@@ -1064,7 +1068,19 @@ impl Game<'_> {
             }
             (s.next_entity == self.next_entity).then_some(near)
         });
-        if near.is_empty() && mobs.as_ref().is_some_and(Vec::is_empty) {
+        // Outside the mobs' turn the index may already know there are no
+        // listeners. Avoid resolving every falling entity's UUID then too.
+        // The mod hook above still gets the event before this check.
+        if near.is_empty()
+            && mobs.as_ref().map_or_else(
+                || {
+                    self.mobs.is_empty()
+                        || self.sculk.listeners_of == Some(self.mobs.stamp())
+                            && self.sculk.listeners.is_empty()
+                },
+                Vec::is_empty,
+            )
+        {
             return;
         }
         let ctx = ctx.unwrap_or_else(|| make_ctx(self));
@@ -1576,7 +1592,6 @@ impl Game<'_> {
         self.sculk.damaged.clear();
         self.sculk.mounts.clear();
         self.sculk.vehicle_steps.clear();
-        self.sculk.falling_items.clear();
         self.sculk.trackers_primed = false;
         let ticking = self.entity_ticking_area();
         for i in 0..self.mobs.len() {
@@ -1606,12 +1621,10 @@ impl Game<'_> {
     /// emission while idle), the hits each mob already took, and the
     /// rides already in place. Vehicles keep no counters of their own,
     /// and `vehicle_steps` swaps with the level (`swap_level` forces a
-    /// re-prime on every swap), so existing vehicle entries and
-    /// `falling_items` are kept and only missing vehicles start where
-    /// they stand — clearing them here would reset every cart and boat
-    /// to zero travel on multi-level servers each time levels alternate.
-    /// (After an idle stretch both are already empty: the idle tick
-    /// clears them.) Nothing is posted.
+    /// re-prime on every swap), so only missing vehicles start where
+    /// they stand. Clearing existing entries here would reset every cart
+    /// and boat to zero travel each time levels alternate.
+    /// The idle tick clears those entries. Nothing is posted.
     fn sculk_prime_entity_trackers(&mut self) {
         self.sculk.steps.clear();
         self.sculk.damaged.clear();
@@ -2473,8 +2486,12 @@ impl Game<'_> {
     fn tick_darkness_blend(&mut self) {
         self.sculk.darkness = darkness_blend_tick(&self.potions.effects, self.sculk.darkness);
     }
-    /// The darkness effect's blend factor at the partial tick.
+    /// `LivingEntity.getEffectBlendFactor` for darkness: its blend at the partial tick, and
+    /// nothing once the effect is gone, though the blend is only dropped at the next tick.
     pub(super) fn darkness_blend(&self, partial: f32) -> f32 {
+        if self.potions.effects.get("darkness").is_none() {
+            return 0.0;
+        }
         let (previous, current) = self.sculk.darkness;
         previous + (current - previous) * partial
     }
@@ -2497,7 +2514,7 @@ impl Game<'_> {
     }
 
     /// The Darkness Pulsing option, then `darkness_scale` listeners' answer while darkness is
-    /// drawn. The blend outlives a removed effect by up to a tick, and is still asked about.
+    /// drawn.
     fn darkness_scale(&self, partial: f32) -> f32 {
         let option = self.settings.file.double("darknessEffectScale") as f32;
         if !mod_api::__private::listened(mod_api::HookId::DarknessScale)
@@ -3080,10 +3097,6 @@ impl Game<'_> {
         self.tick_player_sculk_events();
         self.tick_mob_sculk_events();
         self.tick_vehicle_sculk_events();
-        if !self.sculk.falling_items.is_empty() {
-            let present: HashSet<u32> = self.dropped.iter().map(|item| item.id).collect();
-            self.sculk.falling_items.retain(|id| present.contains(id));
-        }
         self.item_redstone_steps();
     }
     /// `ItemEntity.tick` steps on redstone ore even on a tick with no move.
@@ -3096,23 +3109,6 @@ impl Game<'_> {
                 let on = self.legacy_on_pos(p, item.support.supporting_block);
                 self.redstone_ore_at([on.x, on.y, on.z], false);
             }
-        }
-    }
-
-    /// `Entity.checkFallDamage` for item movement: retain a fall across an
-    /// exact-height contact, without changing the saved fall-distance getter.
-    pub(super) fn item_landing_event(&mut self, item: &horizon_client::entities::ItemEntity) {
-        let (id, previous, position) = (item.id, item.previous, item.position);
-        let at = [position.x, position.y, position.z];
-        if self.in_water_at(at) {
-            self.sculk.falling_items.remove(&id);
-            return;
-        }
-        if position.y < previous.y {
-            self.sculk.falling_items.insert(id);
-        }
-        if item.on_ground && self.sculk.falling_items.remove(&id) {
-            self.post_landing_event(position, item.support.supporting_block, false);
         }
     }
 
@@ -3135,6 +3131,47 @@ impl Game<'_> {
             [position.x, position.y, position.z],
             context,
         );
+    }
+
+    /// `GameEvent.Context.of(entity, state)` includes the landing entity,
+    /// even if the falling block places itself and disappears this tick.
+    pub(super) fn post_non_living_landing(
+        &mut self,
+        id: u32,
+        position: Vec3,
+        support: Option<BlockPos>,
+        item: Option<&horizon_client::entities::ItemEntity>,
+    ) {
+        let state = self.landing_state(position, support);
+        self.post_non_living_move_event(
+            id,
+            item,
+            "minecraft:hit_ground",
+            [position.x, position.y, position.z],
+            Some(state),
+        );
+    }
+
+    /// `ItemEntity.dampensVibrations` reads the moving stack. The item
+    /// list is lifted out of the game during the turn, so use that item
+    /// directly for both HIT_GROUND and SPLASH.
+    pub(super) fn post_non_living_move_event(
+        &mut self,
+        id: u32,
+        item: Option<&horizon_client::entities::ItemEntity>,
+        event: &'static str,
+        at: [f64; 3],
+        state: Option<BlockStateId>,
+    ) {
+        if self.remote.is_some() || self.options.execution_role.is_client() {
+            return;
+        }
+        self.sculk_prepare();
+        self.post_game_event_with(event, at, |g| {
+            let mut ctx = g.non_living_event_context(id, state, item);
+            ctx.source_uuid = Some(g.uuid_for(id));
+            ctx
+        });
     }
 
     /// Entity.move emits on the authoritative server too, for each ServerPlayer.
@@ -3291,7 +3328,9 @@ impl Game<'_> {
             item: held.item.to_string(),
             can_use_game_master_blocks: self.can_use_game_master_blocks(),
         };
-        self.with_level(|b, level, ticks| b.block_place_can_place(level, ticks, &ctx))
+        self.with_placed_stack(held, |b, level, ticks| {
+            b.block_place_can_place(level, ticks, &ctx)
+        })
     }
 
     /// `RedStoneOreBlock.useItemOn`: the ore's interact runs whatever the
@@ -4536,8 +4575,7 @@ mod tests {
                 0,
             )
             .unwrap();
-            let falling_id = game.dropped[0].id;
-            game.sculk.falling_items.insert(falling_id);
+            game.dropped[0].fall_distance = 4.0;
 
             // Another level's sculk state, ticked between this level's
             // ticks: every swap unprimes, so each tick here re-primes.
@@ -4552,9 +4590,9 @@ mod tests {
                 game.sculk_prime_if_listening();
                 game.sculk.swap_level(&mut other);
             }
-            assert!(
-                game.sculk.falling_items.contains(&falling_id),
-                "priming across swaps keeps falling items (only idle ticks clear them)"
+            assert_eq!(
+                game.dropped[0].fall_distance, 4.0,
+                "priming across swaps keeps the item's pending fall"
             );
             let (info, _) = game
                 .sculk_entity((6, 64, 4))
@@ -4684,6 +4722,7 @@ mod tests {
             // it walked (as its tick does), just short of a step.
             pig.ai.steps.move_dist = 0.9;
             pig.ai.steps.next_step = 1.0;
+            game.next_entity = pig.id;
             game.mobs.push(pig);
             // Stale tracker entries from an earlier stretch with a listener.
             game.sculk.steps.insert(
@@ -4698,7 +4737,17 @@ mod tests {
             );
             game.sculk.damaged.insert(1, 7);
             game.sculk.mounts.insert(Who::Mob(1), (99, [0.0, 0.0, 0.0]));
-            game.sculk.falling_items.insert(1234);
+            // An item finishes a fall while no listener is present.
+            game.spawn_item(
+                ItemStack::new("minecraft:stone", 1),
+                [7.5, 65.0, 2.5],
+                [0.0; 3],
+                0,
+            )
+            .unwrap();
+            game.dropped[0].fall_distance = 4.0;
+            game.ticked_entities_through = u32::MAX;
+            game.tick_items();
             game.sculk.tracker.cooldown_ticks = 3;
             assert!(game.sculk.index.set.is_empty());
 
@@ -4708,9 +4757,9 @@ mod tests {
             assert!(game.sculk.steps.is_empty(), "no steps tracked while idle");
             assert!(game.sculk.damaged.is_empty(), "no hits tracked while idle");
             assert!(game.sculk.mounts.is_empty(), "no mounts tracked while idle");
-            assert!(
-                game.sculk.falling_items.is_empty(),
-                "no falling items tracked while idle"
+            assert_eq!(
+                game.dropped[0].fall_distance, 0.0,
+                "the idle landing is over"
             );
             assert!(!game.sculk.trackers_primed);
             assert_eq!(

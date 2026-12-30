@@ -4,6 +4,7 @@
 mod loading;
 #[path = "functions/registry_graph.rs"]
 mod registry_graph;
+pub(super) use registry_graph::PreparedFiles;
 #[path = "functions/slot_sources.rs"]
 mod slot_sources;
 
@@ -298,6 +299,8 @@ pub(super) struct PackStack {
     skipped_recipes: std::sync::OnceLock<SkippedRecipes>,
     /// The same for the mods' loot tables, predicates, advancements and the like.
     skipped_files: std::sync::OnceLock<registry_graph::SkippedFiles>,
+    /// The registries' files of the built-in pack, when they were read ahead (loading.rs).
+    prepared: std::sync::Mutex<Option<PreparedFiles>>,
 }
 impl PackStack {
     /// The enabled packs in `enabled` (the selected) order, later overriding
@@ -424,6 +427,7 @@ pub(super) fn pack_stack_with(
         tags: Default::default(),
         skipped_recipes: Default::default(),
         skipped_files: Default::default(),
+        prepared: Default::default(),
     }
 }
 
@@ -603,14 +607,24 @@ impl Game<'_> {
         }
         let _ = self.reload_datapacks(false, &self.level.enabled_features.clone());
     }
+    /// Loads the opened world's data packs, reading all of their files now.
     pub(super) fn open_world_datapacks(
         &mut self,
         enabled_features: &[String],
     ) -> Result<PackStack, ReloadStageError> {
+        self.open_world_datapacks_with(enabled_features, None)
+    }
+    /// Loads the opened world's data packs. `prepared`: the built-in pack's registry files, when
+    /// they were read ahead.
+    pub(super) fn open_world_datapacks_with(
+        &mut self,
+        enabled_features: &[String],
+        prepared: Option<PreparedFiles>,
+    ) -> Result<PackStack, ReloadStageError> {
         // Function admission parses commands immediately, including block arguments.
         // Populate static registries on first open; admission synchronizes pack IDs.
         horizon_client::spans::startup::time("dp.registries", || self.build_registries());
-        self.load_datapacks(enabled_features, PackLoad::OpenWorld)
+        self.load_datapacks(enabled_features, PackLoad::OpenWorld, prepared)
             .inspect_err(|error| {
                 if let ReloadStageError::DataSource(reason) = error {
                     log::error!("{reason}");
@@ -631,7 +645,7 @@ impl Game<'_> {
         } else {
             PackLoad::LibraryOnly
         };
-        self.load_datapacks(enabled_features, mode)
+        self.load_datapacks(enabled_features, mode, None)
     }
 
     /// `ServerFunctionLibrary.reload`: the world's registry and tags must be
@@ -640,6 +654,7 @@ impl Game<'_> {
         &mut self,
         enabled_features: &[String],
         mode: PackLoad,
+        prepared: Option<PreparedFiles>,
     ) -> Result<PackStack, ReloadStageError> {
         let jars_step = horizon_client::spans::startup::step("dp.check_jars");
         horizon_client::mod_content::check_jars(
@@ -684,6 +699,7 @@ impl Game<'_> {
             enabled_features,
             &additional,
         );
+        stack.prepared = std::sync::Mutex::new(prepared);
         if mode == PackLoad::Reload && self.cmds.vanilla_disabled {
             // The saved selection has no `vanilla` to take the place from, so
             // it would read as 0 and flip the packs below it (and the passive
@@ -804,6 +820,8 @@ impl Game<'_> {
         // functions compile; on a world's first open they joined the catalog
         // only after the commands' registries were built.
         self.sync_damage_type_registry();
+        // The same for the packs' worldgen ids and tags (`execute if biome ... #tag`).
+        self.sync_worldgen_registries(stack);
         // The same candidate the prepare step checked: on a world's first open its item tags
         // are not in the live tables yet.
         let (mut registries, errors) = self.check_slot_sources(&store);
@@ -909,7 +927,7 @@ impl Game<'_> {
         }
         self.fns.resources = resources;
         self.fns.replace_store(store);
-        self.sync_function_registries(stack);
+        self.sync_function_registries();
     }
     /// The item and block tags the world's packs define, as `TagLoader` binds
     /// them into the registries before the functions compile: the item and
@@ -1032,7 +1050,7 @@ impl Game<'_> {
         ids.dedup();
         self.ui.registries.recipes = ids;
     }
-    pub(super) fn sync_function_registries(&mut self, stack: &PackStack) {
+    pub(super) fn sync_function_registries(&mut self) {
         self.sync_schedule_registry();
         self.sync_enchantment_registries();
         self.sync_recipe_registries();
@@ -1076,6 +1094,13 @@ impl Game<'_> {
         if self.cmds.vanilla_disabled {
             reg.datapacks_disabled.insert(0, "vanilla".into());
         }
+    }
+
+    /// The worldgen ids and tags the world's packs add. `RegistryDataLoader` loads
+    /// them before `ServerFunctionLibrary` compiles, so a function that names a
+    /// pack's own `#tag` parses on the world's first open.
+    fn sync_worldgen_registries(&mut self, stack: &PackStack) {
+        let reg = &mut self.ui.registries;
         // A pack's worldgen ids join the completion registries
         // (`command-registries.json` lists only the game's own), and so do
         // its worldgen tag ids for the `#tag` completions. The packs are the
@@ -2517,8 +2542,10 @@ mod tests {
                 game.load_world(request).unwrap();
                 let ids = game.ui.registries.ids("minecraft:worldgen/feature");
                 assert!(ids.iter().any(|id| id == "minecraft:oak"), "{ids:?}");
-                for registry in ["minecraft:worldgen/feature", "minecraft:worldgen/placed_feature"]
-                {
+                for registry in [
+                    "minecraft:worldgen/feature",
+                    "minecraft:worldgen/placed_feature",
+                ] {
                     let ids = game.ui.registries.ids(registry);
                     assert_eq!(ids.iter().any(|id| id == "x:layer"), packed, "{registry}");
                     assert!(!ids.iter().any(|id| id == "x:bad"), "{registry}");
@@ -3425,7 +3452,12 @@ mod tests {
             );
             assert!(game.items().item_tags["test:sample"].contains("minecraft:stone"));
             assert!(game.stations().recipe_index.contains("test:sample"));
-            assert!(game.ui.registries.recipes.contains(&"test:sample".to_owned()));
+            assert!(
+                game.ui
+                    .registries
+                    .recipes
+                    .contains(&"test:sample".to_owned())
+            );
             // Changes on disk must not make the first tick reload any table.
             std::fs::write(&function, "scoreboard objectives add changed dummy\n").unwrap();
             std::fs::write(
@@ -3473,8 +3505,19 @@ mod tests {
                     .tags
                     .contains(&"test:feature_marker".to_owned())
             );
-            assert!(!game.ui.registries.recipes.contains(&"test:sample".to_owned()));
-            assert!(game.ui.registries.recipes.contains(&"test:reloaded".to_owned()));
+            assert!(
+                !game
+                    .ui
+                    .registries
+                    .recipes
+                    .contains(&"test:sample".to_owned())
+            );
+            assert!(
+                game.ui
+                    .registries
+                    .recipes
+                    .contains(&"test:reloaded".to_owned())
+            );
             (game.world_tables, game.health_resources, _) = game
                 .stage_world_tables(&stack, false, &game.options.resources.clone())
                 .unwrap();
@@ -4678,7 +4721,10 @@ mod required_tag_tests {
         assert!(region.share_from(&server));
         let files = Arc::clone(&region.files);
         assert!(Arc::ptr_eq(&files, &server.files));
-        assert_eq!(region.store.functions["test:fn"].lines[0], datapack::FunctionLine::Command("say old".into()));
+        assert_eq!(
+            region.store.functions["test:fn"].lines[0],
+            datapack::FunctionLine::Command("say old".into())
+        );
 
         region
             .predicate_tags
@@ -4693,9 +4739,15 @@ mod required_tag_tests {
 
         server.replace_store(store_with("say new", b"new"));
         assert!(region.share_from(&server));
-        assert_eq!(region.store.functions["test:fn"].lines[0], datapack::FunctionLine::Command("say new".into()));
+        assert_eq!(
+            region.store.functions["test:fn"].lines[0],
+            datapack::FunctionLine::Command("say new".into())
+        );
         assert!(Arc::ptr_eq(&region.files, &server.files));
-        assert_eq!(region.files["tags/test:item/changed"], vec![b"new".to_vec()]);
+        assert_eq!(
+            region.files["tags/test:item/changed"],
+            vec![b"new".to_vec()]
+        );
         assert!(region.predicate_tags.lock().unwrap().is_empty());
     }
 

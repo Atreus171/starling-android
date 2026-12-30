@@ -342,9 +342,8 @@ pub(super) struct Crystal {
     pub invulnerable: bool,
     /// `Entity.remainingFireTicks`, saved as `Fire` (`Tag::Short`).
     pub fire_ticks: i32,
-    /// `onGround` and `fallDistance`: a crystal never moves itself, so they stay
-    /// as loaded until `/tp` grounds it or a cobweb or powder snow resets the
-    /// fall (`crystal.rs`).
+    /// `onGround` and `fallDistance`: a crystal never moves itself. Its block
+    /// effects can still reset its fall on landing or inside a block.
     pub fall: (bool, f64),
     /// `Motion` and `Rotation`, as loaded: `EndCrystal.tick` never moves or turns it.
     pub motion: Vec3,
@@ -1521,7 +1520,7 @@ fn wrap(d: f32) -> f32 {
     r
 }
 /// `Mth.wrapDegrees(double)`.
-fn wrap64(d: f64) -> f64 {
+pub(super) fn wrap64(d: f64) -> f64 {
     let mut r = d % 360.0;
     if r >= 180.0 {
         r -= 360.0;
@@ -1748,6 +1747,29 @@ impl Game<'_> {
             .map(horizon_client::lan::playerdata::ints_uuid);
         let entity = uuid.and(self.player.as_ref()).map(|p| p.entity_id);
         (uuid, entity)
+    }
+
+    /// The living of [`Self::fight_players`] whose box meets `area`, in its order, without what
+    /// it works out for each player (how visible each one's armor and effects leave it).
+    pub(super) fn fight_players_in(&self, area: Aabb) -> Vec<FightWho> {
+        let host = self.player.as_ref().filter(|p| {
+            p.bounds().intersects(area)
+                && !p.health.dead_or_dying()
+                && !self.current_staff_vanished()
+        });
+        let guests = self.lan.iter().flat_map(|h| {
+            h.hub.guests.iter().filter(move |g| {
+                super::lan_mobs::guest_bounds(g).intersects(area)
+                    && !g.dead
+                    && h.hub.here(g)
+                    && g.loaded
+                    && !h.staff_vanished(g.uuid)
+            })
+        });
+        host.map(|_| FightWho::Host)
+            .into_iter()
+            .chain(guests.map(|g| FightWho::Guest(g.conn)))
+            .collect()
     }
 
     pub(super) fn fight_players(&self) -> Vec<FightPlayer> {
@@ -2642,6 +2664,10 @@ impl Game<'_> {
             self.settle_dragon_phases();
         }
         let silent = self.dragon_silent();
+        let play_hurt = self
+            .combat
+            .attack()
+            .plays_hurt_sound(Some(self.items()), hit_source.damage_type);
         let Some(d) = self.dragon.as_mut() else {
             return hurt;
         };
@@ -2649,11 +2675,14 @@ impl Game<'_> {
             // Mob.playHurtSound: the ambient sound clock starts again.
             d.ambient_time = -AMBIENT_INTERVAL;
             let at = [d.position.x, d.position.y, d.position.z];
-            let pitch = 0.8 + self.world.random.next_float() * 0.3;
-            // Entity.playSound: a silent dragon's hurt sound is never heard.
-            if !silent {
-                self.audio
-                    .play("minecraft:entity.ender_dragon.hurt", Some(at), 5.0, pitch);
+            // LivingEntity.getHurtSoundForDamage precedes makeSound's pitch
+            // draw. A silent entity still draws it for an untagged hit.
+            if play_hurt {
+                let pitch = 0.8 + self.world.random.next_float() * 0.3;
+                if !silent {
+                    self.audio
+                        .play("minecraft:entity.ender_dragon.hurt", Some(at), 5.0, pitch);
+                }
             }
             if kind == DamageKind::Thorns {
                 self.audio
@@ -3537,7 +3566,7 @@ impl Game<'_> {
             if horizontal > 0.0 {
                 yd = (yd / horizontal).clamp(-max, max);
             }
-            d.velocity.y += yd * 0.01;
+            d.velocity.y += yd * 0.1;
             d.yaw = wrap(d.yaw);
             // Mth.sin / Mth.cos (the table) and Mth.atan2, as vanilla computes them: a hovering
             // dragon's target is a hair away, where the exact functions turn it another way.
@@ -4256,7 +4285,13 @@ impl Game<'_> {
     /// The boss bars' draws on a `w` x `h` GUI.
     pub(super) fn boss_bar_draws(&self, w: i32, h: i32) -> Vec<hud_layout::GuiDraw> {
         let now = horizon_client::boss_overlay::now_millis();
-        let bars = self.boss_overlay.bars(now);
+        let mut bars = self.boss_overlay.bars(now);
+        if mod_api::__private::listened(mod_api::HookId::DrawnText) {
+            for bar in &mut bars {
+                bar.name = bar.name.resolve_legacy();
+                self.drawn_text(mod_api::DrawnTextKind::BossBarName, &mut bar.name);
+            }
+        }
         // NeoForge's `CustomizeGuiOverlayEvent.BossEventProgress`, asked per
         // bar only while a mod listens.
         let customized = mod_api::__private::listened(mod_api::HookId::CustomizeBossEventProgress);
@@ -5739,6 +5774,13 @@ impl Game<'_> {
         let _ = self.activate_exit_portal();
         self.fight.dirty = true;
     }
+    /// Run the healing-beam search without waiting for a random tick.
+    #[cfg(test)]
+    pub(super) fn choose_test_healing_crystal(&mut self) {
+        let at = self.dragon.as_ref().unwrap().position;
+        self.dragon.as_mut().unwrap().nearest_crystal = self.nearest_crystal_to(at);
+    }
+
     /// `EnderDragon.checkCrystals`' search: the nearest crystal whose box
     /// meets the dragon's box grown by 32.
     fn nearest_crystal_to(&self, p: Vec3) -> Option<horizon_client::join_seq::JoinSeq> {

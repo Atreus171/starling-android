@@ -233,6 +233,7 @@ impl DisconnectBack {
     }
 }
 mod page;
+pub mod saved;
 
 /// `DisconnectedScreen`'s title: which of vanilla's listeners saw the connection end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -409,9 +410,9 @@ fn favicon_bytes(json: &serde_json::Value) -> Option<Vec<u8>> {
     crate::skins::base64_decode(&base64)
 }
 fn ping_all(servers: &[ServerEntry], pings: &Pings, icons: &Icons, file: &Path) {
+    let offline = crate::desktop::agent_session();
     for s in servers {
         let address = s.ip.clone();
-        pings.lock().unwrap().insert(address.clone(), Ping::Pinging);
         let saved = s.icon.clone();
         if let Some(pixels) = saved
             .as_deref()
@@ -421,6 +422,10 @@ fn ping_all(servers: &[ServerEntry], pings: &Pings, icons: &Icons, file: &Path) 
         {
             icons.lock().unwrap().insert(address.clone(), pixels);
         }
+        if offline {
+            continue;
+        }
+        pings.lock().unwrap().insert(address.clone(), Ping::Pinging);
         let (pings, icons, file) = (pings.clone(), icons.clone(), file.to_owned());
         let _ = std::thread::Builder::new()
             .name("horizon-ping".into())
@@ -695,6 +700,21 @@ fn list_area(w: f32, h: f32) -> (f32, f32, f32) {
         (w / 2.0).floor() - (ROW_WIDTH / 2.0).floor(),
     )
 }
+fn lan_status() -> String {
+    if crate::desktop::agent_session() {
+        format!(
+            "{} ({})",
+            crate::lang::get_or("lanServer.title", "LAN World"),
+            crate::lang::get_or("options.off", "OFF")
+        )
+    } else {
+        crate::lang::get_or(
+            "lanServer.scanning",
+            "Scanning for games on your local network",
+        )
+    }
+}
+
 /// `NetworkServerEntry.getServerNarration`: "LAN World" and the MOTD.
 fn lan_narration(motd: &str) -> Text {
     Text::empty()
@@ -1408,10 +1428,7 @@ impl Screen {
                             Row::Server(k) => {
                                 Self::server_narration(&servers[k], pings.get(&servers[k].ip))
                             }
-                            Row::LanHeader => crate::lang::get_or(
-                                "lanServer.scanning",
-                                "Scanning for games on your local network",
-                            ),
+                            Row::LanHeader => lan_status(),
                             Row::Lan(k) => crate::screen_narrator::translate(
                                 "narrator.select",
                                 &[&lan_narration(&games[k].motd).plain()],
@@ -1592,16 +1609,17 @@ impl Screen {
                         Row::LanHeader => {
                             // LANHeader's LoadingDotsWidget: the label, then
                             // the dots on its last line, both centred.
-                            let label = crate::lang::get_or(
-                                "lanServer.scanning",
-                                "Scanning for games on your local network",
-                            );
+                            let label = lan_status();
                             let middle = cx + ((ROW_WIDTH - 4.0) / 2.0).floor();
                             let lw = HudBatch::text_width(atlas, &label).ceil();
                             let lx = middle - (lw / 2.0).floor();
                             let centre = lx + (lw / 2.0).floor();
                             batch.text(atlas, &label, lx, cy + 2.0, u32::MAX, false);
-                            let dots = loading_dots(millis);
+                            let dots = if crate::desktop::agent_session() {
+                                ""
+                            } else {
+                                loading_dots(millis)
+                            };
                             let dw = HudBatch::text_width(atlas, dots).ceil();
                             batch.text(
                                 atlas,
@@ -1804,8 +1822,9 @@ impl Screen {
             } => {
                 // DisconnectedScreen: the reason wraps to width - 50, rendered in the language
                 // the player has now, not the one it was resolved in.
-                let reason = reason_plain(reason);
-                let wrapped = wrap(&reason, (w.ceil() - 50.0).max(1.0), atlas);
+                let wrapped = atlas
+                    .font
+                    .split_formatted(&reason_text(reason), (w.ceil() - 50.0).max(1.0));
                 lines.set(wrapped.len());
                 let l = disconnected_layout(
                     h,
@@ -1813,9 +1832,13 @@ impl Screen {
                     retry.is_some(),
                     disconnected_extra_buttons(report, bug_report).len(),
                 );
-                centered(batch, &title.text(), l.title, rgba(170, 170, 170, 255));
+                // StringWidget and MultiLineTextWidget: white unless the component
+                // says otherwise.
+                centered(batch, &title.text(), l.title, u32::MAX);
                 for (i, line) in wrapped.iter().enumerate() {
-                    centered(batch, line, l.message + i as f32 * 9.0, u32::MAX);
+                    let x = centered_x(w, atlas.font.width_text(line));
+                    let y = l.message + i as f32 * 9.0;
+                    batch.text_styled(atlas, line, x, y, u32::MAX, true);
                 }
                 if let Some(r) = retry {
                     let now = std::time::Instant::now();
@@ -2110,18 +2133,7 @@ impl Screen {
                             e.ip = entry.ip;
                             e.accept_textures = entry.accept_textures;
                         }
-                        // addServerCallback: ServerList.unhide brings back a hidden entry
-                        // for the address, given the new name and icon
-                        // (copyNameIconFrom); it keeps its other settings.
-                        None => match list.hidden.iter().position(|h| h.ip == entry.ip) {
-                            Some(h) => {
-                                let mut e = list.hidden.remove(h);
-                                e.name = entry.name;
-                                e.icon = entry.icon;
-                                list.shown.push(e);
-                            }
-                            None => list.shown.push(entry),
-                        },
+                        None => list.add_shown(entry),
                     }
                     list.save()
                 });
@@ -2604,11 +2616,16 @@ fn disconnected_layout(h: f32, lines: usize, retry: bool, extra: usize) -> Disco
 /// decoded again here, at the moment it draws and narrates, as `DisconnectedScreen` renders its
 /// own component every frame.
 pub fn reason_plain(reason: &Text) -> String {
+    reason_text(reason).plain()
+}
+
+/// [`reason_plain`] with the component's styles.
+fn reason_text(reason: &Text) -> Text {
     match reason.source_component() {
         // The resolver `Text::from(Value)` uses: a selector reads as its own text.
-        Some(source) => crate::component::to_text(source, &mut |s| Text::literal(s)).plain(),
+        Some(source) => crate::component::to_text(source, &mut |s| Text::literal(s)),
         // Span-only text keeps no component to resolve again: nothing in it to translate.
-        None => reason.plain(),
+        None => reason.clone(),
     }
 }
 
