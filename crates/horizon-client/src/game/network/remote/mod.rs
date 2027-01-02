@@ -679,6 +679,9 @@ pub(super) struct Remote {
     /// `ClientPlayerNetworkEvent.LoggingOut` was fired for this connection: every way out
     /// of a world reports it once.
     logged_out: bool,
+    /// The mods heard that every entity of the level left (`client_entity_leave`): the ones
+    /// still tracked are not told again.
+    pub(super) entities_left: bool,
     /// The other levels' worlds the server opened on `horizon:levels` (`viewed_worlds`).
     pub(in crate::game) viewed: super::viewed_worlds::ViewedWorlds,
     /// The level's hashed seed (login, respawn): the folder of its kept chunks
@@ -714,6 +717,9 @@ pub(super) struct Remote {
     pub(in crate::game) local_position_base: Option<Vec3>,
     last_input: u8,
     was_sprinting: bool,
+    /// The movement packets that left, for `client_sent_movement`: a cell, as `send`
+    /// records them.
+    pub(in crate::game) sent_movement: std::cell::Cell<wire::SentPose>,
     /// The slot the server last heard (`MultiPlayerGameMode.carriedIndex`): a cell, so `send` can
     /// send a new one first (`ensureHasSentCarriedItem`).
     carried: std::cell::Cell<Option<usize>>,
@@ -881,11 +887,11 @@ pub(super) struct Remote {
     pub(super) level_players: HashMap<i32, u128>,
     /// The profile name each player entity was created with (`RemotePlayer.getGameProfile`): it outlives the
     /// player-list entry, which servers remove to hide their NPCs from the list.
-    level_player_names: HashMap<i32, String>,
+    pub(super) level_player_names: HashMap<i32, String>,
     /// The `textures` each player entity found in the player list first
     /// (`AbstractClientPlayer.getPlayerInfo` keeps that `PlayerInfo`): its skin
     /// outlives the entry, which NPC plugins remove a moment after spawning.
-    level_player_textures: HashMap<i32, StoredTextures>,
+    pub(super) level_player_textures: HashMap<i32, StoredTextures>,
     /// `ClientPacketListener.seenPlayers`: the player-info entries of the
     /// players whose entity this connection has added. It outlives an entity's
     /// removal and a dimension change, as vanilla's does.
@@ -1048,6 +1054,7 @@ mod tick_entities;
 mod use_prediction;
 mod vehicle_interpolation;
 mod wire;
+pub(in crate::game) use wire::SentPose;
 
 // The `Game` methods moved into the files above stay here as the mod points they were, by name, module path and
 // signature; each forwards to its body in its file.
@@ -1804,6 +1811,9 @@ impl Game<'_> {
     pub(super) fn remote_menu_ops(&mut self, ops: &[(Option<usize>, i32, Input)]) -> bool {
         self.remote_menu_ops_body(ops)
     }
+    pub(super) fn remote_clone_unpredicted(&mut self, internal: usize) -> bool {
+        self.remote_clone_unpredicted_body(internal)
+    }
     pub(super) fn remote_quick_move_unpredicted(&mut self, internal: usize) -> bool {
         self.remote_quick_move_unpredicted_body(internal)
     }
@@ -1961,29 +1971,9 @@ fn wrap_degrees(a: f32) -> f32 {
     }
 }
 
-/// `LivingEntity.tick`'s body target and `tickHeadTurn` for another player:
-/// the body turns toward where it walks (backwards when walking back), or to
-/// the look while the arm swings, and stays within 50 degrees of the look.
+/// `LivingEntity.tickHeadTurn` for another player: it has no `BodyRotationControl`.
 fn remote_player_head_turn(m: &mut Mob) {
-    let (dx, dz) = (m.position.x - m.previous.x, m.position.z - m.previous.z);
-    let mut target = m.body_yaw;
-    if (dx * dx + dz * dz) as f32 > 0.002_500_000_2 {
-        let walk = (dz.atan2(dx) as f32).to_degrees() - 90.0;
-        let facing = (wrap_degrees(m.yaw) - walk).abs();
-        target = if 95.0 < facing && facing < 265.0 {
-            walk - 180.0
-        } else {
-            walk
-        };
-    }
-    if m.anim.attack_anim > 0.0 {
-        target = m.yaw;
-    }
-    m.body_yaw += wrap_degrees(target - m.body_yaw) * 0.3;
-    let head = wrap_degrees(m.yaw - m.body_yaw);
-    if head.abs() > 50.0 {
-        m.body_yaw += head - head.signum() * 50.0;
-    }
+    m.living_head_turn();
 }
 
 /// A click sent to a server: its slot, button and input, the slots it
